@@ -3,8 +3,7 @@ export interface DeckAttachment {
   filename: string;
   contentType: string;
   sizeBytes: number;
-  previewUrl: string;
-  downloadUrl: string;
+  viewToken: string;
   expiresAt: number;
 }
 

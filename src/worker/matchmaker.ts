@@ -223,6 +223,27 @@ export class MatchmakerDO extends DurableObject<Env> {
     this.leaveCurrentRoom(ws, att, true);
   }
 
+  private async wipeRoomDecks(roomId: string): Promise<void> {
+    try {
+      const result = await this.env.DB.prepare(
+        'SELECT r2_key FROM pitch_decks WHERE room_id = ?'
+      )
+        .bind(roomId)
+        .all<{ r2_key: string }>();
+
+      const keys = (result.results || []).map((r) => r.r2_key).filter(Boolean);
+      if (keys.length > 0) {
+        await this.env.DECKS_BUCKET.delete(keys);
+      }
+
+      await this.env.DB.prepare('DELETE FROM pitch_decks WHERE room_id = ?')
+        .bind(roomId)
+        .run();
+    } catch {
+      // Best-effort cleanup
+    }
+  }
+
   private leaveCurrentRoom(
     ws: WebSocket,
     att: SessionAttachment,
@@ -239,10 +260,13 @@ export class MatchmakerDO extends DurableObject<Env> {
 
     if (roomId) {
       this.ctx.waitUntil(
-        this.env.DB.prepare('UPDATE chat_rooms SET ended_at = ? WHERE id = ? AND ended_at IS NULL')
-          .bind(Date.now(), roomId)
-          .run()
-          .catch(() => {})
+        Promise.all([
+          this.env.DB.prepare('UPDATE chat_rooms SET ended_at = ? WHERE id = ? AND ended_at IS NULL')
+            .bind(Date.now(), roomId)
+            .run()
+            .catch(() => {}),
+          this.wipeRoomDecks(roomId),
+        ])
       );
     }
 
@@ -392,8 +416,7 @@ export class MatchmakerDO extends DurableObject<Env> {
         filename: req.filename,
         contentType: req.contentType,
         sizeBytes: req.sizeBytes,
-        previewUrl: `/api/decks/${req.deckId}?token=${encodeURIComponent(uploaderToken)}`,
-        downloadUrl: `/api/decks/${req.deckId}?token=${encodeURIComponent(uploaderToken)}&download=1`,
+        viewToken: uploaderToken,
         expiresAt,
       },
     });
@@ -419,8 +442,7 @@ export class MatchmakerDO extends DurableObject<Env> {
           filename: req.filename,
           contentType: req.contentType,
           sizeBytes: req.sizeBytes,
-          previewUrl: `/api/decks/${req.deckId}?token=${encodeURIComponent(partnerToken)}`,
-          downloadUrl: `/api/decks/${req.deckId}?token=${encodeURIComponent(partnerToken)}&download=1`,
+          viewToken: partnerToken,
           expiresAt,
         },
       });

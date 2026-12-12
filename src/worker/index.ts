@@ -13,13 +13,12 @@ const MAX_DECK_BYTES = 10 * 1024 * 1024; // 10 MB
 const DECK_LINK_TTL_MS = 1000 * 60 * 15; // 15 minutes
 
 type AllowedDocType = {
-  ext: '.pdf' | '.doc' | '.docx';
+  ext: '.pdf' | '.docx';
   mime: string;
 };
 
 const ALLOWED_MIME_TYPES = new Set([
   'application/pdf',
-  'application/msword',
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   'application/octet-stream',
   '',
@@ -34,7 +33,7 @@ function getMatchmakerStub(env: Env): DurableObjectStub<MatchmakerDO> {
   return env.MATCHMAKER.get(id);
 }
 
-function sanitizeFilename(name: string, ext: '.pdf' | '.doc' | '.docx'): string {
+function sanitizeFilename(name: string, ext: '.pdf' | '.docx'): string {
   const base = name.split(/[/\\]/).pop() || `pitch-deck${ext}`;
   const cleaned = base.replace(/[^a-zA-Z0-9._\- ]/g, '_').trim();
   const safe = cleaned.length > 0 ? cleaned.slice(0, 120) : `pitch-deck${ext}`;
@@ -53,21 +52,6 @@ function hasPdfMagicBytes(bytes: Uint8Array): boolean {
   );
 }
 
-function hasDocMagicBytes(bytes: Uint8Array): boolean {
-  // OLE2 Compound Document: D0 CF 11 E0 A1 B1 1A E1
-  return (
-    bytes.length >= 8 &&
-    bytes[0] === 0xd0 &&
-    bytes[1] === 0xcf &&
-    bytes[2] === 0x11 &&
-    bytes[3] === 0xe0 &&
-    bytes[4] === 0xa1 &&
-    bytes[5] === 0xb1 &&
-    bytes[6] === 0x1a &&
-    bytes[7] === 0xe1
-  );
-}
-
 function hasDocxMagicBytes(bytes: Uint8Array): boolean {
   // ZIP header: PK\x03\x04
   if (
@@ -79,7 +63,6 @@ function hasDocxMagicBytes(bytes: Uint8Array): boolean {
   ) {
     return false;
   }
-  // Verify OOXML Word structure marker ("word/" or "[Content_Types].xml")
   const sample = new TextDecoder('latin1').decode(bytes.subarray(0, Math.min(bytes.length, 65536)));
   return sample.includes('word/') || sample.includes('[Content_Types].xml');
 }
@@ -92,17 +75,12 @@ function detectAllowedDocument(
   const lower = filename.toLowerCase();
   const mime = (mimeType || '').toLowerCase();
 
-  // Explicitly reject images and disallowed MIME types
   if (mime.startsWith('image/') || !ALLOWED_MIME_TYPES.has(mime)) {
     return null;
   }
 
   if (lower.endsWith('.pdf') && hasPdfMagicBytes(bytes)) {
     return { ext: '.pdf', mime: 'application/pdf' };
-  }
-
-  if (lower.endsWith('.doc') && hasDocMagicBytes(bytes)) {
-    return { ext: '.doc', mime: 'application/msword' };
   }
 
   if (lower.endsWith('.docx') && hasDocxMagicBytes(bytes)) {
@@ -184,7 +162,7 @@ async function handleDeckUpload(request: Request, env: Env): Promise<Response> {
   const docType = detectAllowedDocument(file.name, file.type, bytes);
   if (!docType) {
     return Response.json(
-      { error: 'Only PDF, DOC, or DOCX pitch deck documents are allowed.' },
+      { error: 'Only PDF or DOCX pitch deck documents are allowed.' },
       { status: 415 }
     );
   }
@@ -249,15 +227,28 @@ async function handleDeckFetch(
   env: Env,
   deckId: string
 ): Promise<Response> {
-  const url = new URL(request.url);
-  const token = url.searchParams.get('token');
-  if (!token) {
-    return new Response('Missing access token.', { status: 401 });
+  // Require BOTH live active room authorization AND expiring deck token.
+  // The moment either user clicks Next / leaves / disconnects, access is revoked immediately.
+  const roomAuth = await verifyRoomAuth(request, env);
+  if (!roomAuth) {
+    return new Response('Conversation ended. Document is no longer available.', {
+      status: 401,
+    });
   }
 
-  const payload = await verifyToken<DeckTokenPayload>(token, getSecret(env));
-  if (!payload || payload.deckId !== deckId) {
-    return new Response('Access link is invalid or has expired.', { status: 403 });
+  const deckToken = request.headers.get('X-Deck-Token');
+  if (!deckToken) {
+    return new Response('Missing view token.', { status: 401 });
+  }
+
+  const payload = await verifyToken<DeckTokenPayload>(deckToken, getSecret(env));
+  if (
+    !payload ||
+    payload.deckId !== deckId ||
+    payload.roomId !== roomAuth.roomId ||
+    payload.sessionId !== roomAuth.sessionId
+  ) {
+    return new Response('View link is invalid or has expired.', { status: 403 });
   }
 
   const row = await env.DB.prepare(
@@ -273,26 +264,20 @@ async function handleDeckFetch(
       size_bytes: number;
     }>();
 
-  if (!row || row.room_id !== payload.roomId) {
-    return new Response('Document not found.', { status: 404 });
+  if (!row || row.room_id !== roomAuth.roomId) {
+    return new Response('Document has been wiped.', { status: 404 });
   }
 
   const object = await env.DECKS_BUCKET.get(row.r2_key);
   if (!object) {
-    return new Response('Document not found in storage.', { status: 404 });
+    return new Response('Document has been wiped.', { status: 404 });
   }
-
-  const isPdf = row.content_type === 'application/pdf';
-  const isDownload = url.searchParams.get('download') === '1' || !isPdf;
-  const disposition = isDownload ? 'attachment' : 'inline';
 
   const headers = new Headers();
   headers.set('Content-Type', row.content_type || 'application/octet-stream');
-  headers.set(
-    'Content-Disposition',
-    `${disposition}; filename="${row.filename.replace(/"/g, '')}"`
-  );
-  headers.set('Cache-Control', 'private, no-store');
+  headers.set('Content-Disposition', 'inline');
+  headers.set('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+  headers.set('Pragma', 'no-cache');
   headers.set('X-Content-Type-Options', 'nosniff');
 
   return new Response(object.body, { status: 200, headers });
@@ -319,7 +304,7 @@ async function handleDeckRefresh(
   }
 
   const expiresAt = Date.now() + DECK_LINK_TTL_MS;
-  const token = await signToken<DeckTokenPayload>(
+  const viewToken = await signToken<DeckTokenPayload>(
     {
       deckId: row.id,
       roomId: row.room_id,
@@ -330,8 +315,7 @@ async function handleDeckRefresh(
   );
 
   return Response.json({
-    previewUrl: `/api/decks/${row.id}?token=${encodeURIComponent(token)}`,
-    downloadUrl: `/api/decks/${row.id}?token=${encodeURIComponent(token)}&download=1`,
+    viewToken,
     expiresAt,
   });
 }

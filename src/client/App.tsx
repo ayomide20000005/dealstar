@@ -4,10 +4,9 @@ import { ChatView, type ChatItem, type ChatStatus } from './components/ChatView'
 import { HomeView } from './components/HomeView';
 
 const MAX_DECK_BYTES = 10 * 1024 * 1024;
-const ALLOWED_EXTENSIONS = ['.pdf', '.doc', '.docx'];
+const ALLOWED_EXTENSIONS = ['.pdf', '.docx'];
 const ALLOWED_MIMES = new Set([
   'application/pdf',
-  'application/msword',
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   '',
 ]);
@@ -157,6 +156,8 @@ export function App() {
           roomTokenRef.current = null;
           setStrangerTyping(false);
           setStatus('ended');
+          // Immediately wipe all shared pitch decks from the chat screen
+          setItems((prev) => prev.filter((item) => item.kind !== 'deck'));
           break;
         }
         case 'error': {
@@ -175,6 +176,7 @@ export function App() {
         roomTokenRef.current = null;
         setStrangerTyping(false);
         setStatus('ended');
+        setItems((prev) => prev.filter((item) => item.kind !== 'deck'));
       }
     };
 
@@ -247,7 +249,7 @@ export function App() {
       const hasValidExt = ALLOWED_EXTENSIONS.some((ext) => lowerName.endsWith(ext));
       const mime = (file.type || '').toLowerCase();
       if (!hasValidExt || mime.startsWith('image/') || !ALLOWED_MIMES.has(mime)) {
-        showError('Only PDF, DOC, or DOCX pitch deck documents are allowed.');
+        showError('Only PDF or DOCX pitch deck documents are allowed.');
         return;
       }
 
@@ -287,44 +289,59 @@ export function App() {
     [showError]
   );
 
-  const handleRefreshDeck = useCallback(
-    async (deckId: string): Promise<DeckAttachment | null> => {
-      const token = roomTokenRef.current;
-      if (!token) return null;
+  const handleFetchDeckBytes = useCallback(
+    async (deck: DeckAttachment): Promise<ArrayBuffer> => {
+      const roomToken = roomTokenRef.current;
+      if (!roomToken) {
+        throw new Error('Conversation ended. Document was wiped.');
+      }
 
-      try {
-        const res = await fetch(`/api/decks/${deckId}/refresh`, {
+      let viewToken = deck.viewToken;
+      if (Date.now() > deck.expiresAt - 15_000) {
+        const refreshRes = await fetch(`/api/decks/${deck.id}/refresh`, {
           method: 'POST',
           headers: {
-            Authorization: `Bearer ${token}`,
+            Authorization: `Bearer ${roomToken}`,
           },
         });
-        if (!res.ok) return null;
-        const data = (await res.json()) as {
-          previewUrl: string;
-          downloadUrl: string;
+        if (!refreshRes.ok) {
+          throw new Error('Document is no longer available.');
+        }
+        const refreshed = (await refreshRes.json()) as {
+          viewToken: string;
           expiresAt: number;
         };
-
-        let updated: DeckAttachment | null = null;
+        viewToken = refreshed.viewToken;
         setItems((prev) =>
-          prev.map((item) => {
-            if (item.kind === 'deck' && item.deck.id === deckId) {
-              updated = {
-                ...item.deck,
-                previewUrl: data.previewUrl,
-                downloadUrl: data.downloadUrl,
-                expiresAt: data.expiresAt,
-              };
-              return { ...item, deck: updated };
-            }
-            return item;
-          })
+          prev.map((item) =>
+            item.kind === 'deck' && item.deck.id === deck.id
+              ? {
+                  ...item,
+                  deck: {
+                    ...item.deck,
+                    viewToken: refreshed.viewToken,
+                    expiresAt: refreshed.expiresAt,
+                  },
+                }
+              : item
+          )
         );
-        return updated;
-      } catch {
-        return null;
       }
+
+      const res = await fetch(`/api/decks/${deck.id}`, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${roomToken}`,
+          'X-Deck-Token': viewToken,
+        },
+        cache: 'no-store',
+      });
+
+      if (!res.ok) {
+        throw new Error('Document is no longer available.');
+      }
+
+      return res.arrayBuffer();
     },
     []
   );
@@ -344,7 +361,7 @@ export function App() {
       onSendMessage={handleSendMessage}
       onTyping={handleTyping}
       onUploadDeck={handleUploadDeck}
-      onRefreshDeck={handleRefreshDeck}
+      onFetchDeckBytes={handleFetchDeckBytes}
       onNext={handleNext}
       onExit={handleExit}
     />

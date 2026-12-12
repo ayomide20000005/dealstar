@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { DeckAttachment } from '../../shared/protocol';
+import { DeckViewerModal } from './DeckViewerModal';
 import { Logo } from './Logo';
 
 export type ChatItem =
@@ -35,7 +36,7 @@ interface ChatViewProps {
   onSendMessage: (text: string) => void;
   onTyping: (isTyping: boolean) => void;
   onUploadDeck: (file: File) => void;
-  onRefreshDeck: (deckId: string) => Promise<DeckAttachment | null>;
+  onFetchDeckBytes: (deck: DeckAttachment) => Promise<ArrayBuffer>;
   onNext: () => void;
   onExit: () => void;
 }
@@ -49,15 +50,7 @@ function formatBytes(bytes: number): string {
 function getDocBadge(filename: string, contentType: string): string {
   const lower = filename.toLowerCase();
   if (lower.endsWith('.docx') || contentType.includes('wordprocessingml')) return 'DOCX';
-  if (lower.endsWith('.doc') || contentType === 'application/msword') return 'DOC';
   return 'PDF';
-}
-
-function isPdfDeck(deck: DeckAttachment): boolean {
-  return (
-    deck.contentType === 'application/pdf' ||
-    deck.filename.toLowerCase().endsWith('.pdf')
-  );
 }
 
 export function ChatView({
@@ -70,7 +63,7 @@ export function ChatView({
   onSendMessage,
   onTyping,
   onUploadDeck,
-  onRefreshDeck,
+  onFetchDeckBytes,
   onNext,
   onExit,
 }: ChatViewProps) {
@@ -91,6 +84,9 @@ export function ChatView({
   useEffect(() => {
     if (status === 'chatting') {
       inputRef.current?.focus();
+    } else {
+      // Immediately close any open document viewer when the chat ends or skips
+      setPreviewDeck(null);
     }
   }, [status]);
 
@@ -158,31 +154,6 @@ export function ChatView({
     onUploadDeck(file);
   };
 
-  const openDeckPreview = async (deck: DeckAttachment) => {
-    if (Date.now() > deck.expiresAt - 15_000) {
-      const refreshed = await onRefreshDeck(deck.id);
-      setPreviewDeck(refreshed ?? deck);
-      return;
-    }
-    setPreviewDeck(deck);
-  };
-
-  const downloadDeck = async (deck: DeckAttachment) => {
-    let targetUrl = deck.downloadUrl;
-    if (Date.now() > deck.expiresAt - 15_000) {
-      const refreshed = await onRefreshDeck(deck.id);
-      if (refreshed) {
-        targetUrl = refreshed.downloadUrl;
-      }
-    }
-    const a = document.createElement('a');
-    a.href = targetUrl;
-    a.download = deck.filename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-  };
-
   const headerStatusText =
     status === 'connecting'
       ? 'Connecting…'
@@ -236,7 +207,6 @@ export function ChatView({
               if (item.kind === 'deck') {
                 const isYou = item.sender === 'you';
                 const badge = getDocBadge(item.deck.filename, item.deck.contentType);
-                const canPreview = isPdfDeck(item.deck);
                 return (
                   <div
                     key={item.id}
@@ -250,26 +220,17 @@ export function ChatView({
                             {item.deck.filename}
                           </span>
                           <span className="deck-size">
-                            {formatBytes(item.deck.sizeBytes)}
+                            {formatBytes(item.deck.sizeBytes)} · View only
                           </span>
                         </div>
                       </div>
                       <div className="deck-actions">
-                        {canPreview && (
-                          <button
-                            type="button"
-                            className="deck-btn"
-                            onClick={() => openDeckPreview(item.deck)}
-                          >
-                            Preview
-                          </button>
-                        )}
                         <button
                           type="button"
                           className="deck-btn deck-btn-primary"
-                          onClick={() => downloadDeck(item.deck)}
+                          onClick={() => setPreviewDeck(item.deck)}
                         >
-                          Download
+                          View Pitch Deck
                         </button>
                       </div>
                     </div>
@@ -328,7 +289,7 @@ export function ChatView({
           <input
             ref={fileInputRef}
             type="file"
-            accept=".pdf,.doc,.docx,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            accept=".pdf,.docx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
             className="sr-only"
             onChange={handleFileChange}
             disabled={!canInteract || uploadingDeck}
@@ -337,7 +298,7 @@ export function ChatView({
           <button
             type="button"
             className="btn-attach"
-            title="Share pitch deck (PDF, DOC, or DOCX, max 10 MB)"
+            title="Share view-only pitch deck (PDF or DOCX, max 10 MB)"
             aria-label="Share pitch deck document"
             disabled={!canInteract || uploadingDeck}
             onClick={() => fileInputRef.current?.click()}
@@ -382,41 +343,12 @@ export function ChatView({
         </form>
       </footer>
 
-      {previewDeck && (
-        <div
-          className="modal-backdrop"
-          onClick={() => setPreviewDeck(null)}
-          role="dialog"
-          aria-modal="true"
-          aria-label={previewDeck.filename}
-        >
-          <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
-            <div className="modal-header">
-              <span className="modal-title">{previewDeck.filename}</span>
-              <div className="modal-actions">
-                <button
-                  type="button"
-                  className="deck-btn deck-btn-primary"
-                  onClick={() => downloadDeck(previewDeck)}
-                >
-                  Download
-                </button>
-                <button
-                  type="button"
-                  className="deck-btn"
-                  onClick={() => setPreviewDeck(null)}
-                >
-                  Close
-                </button>
-              </div>
-            </div>
-            <iframe
-              src={previewDeck.previewUrl}
-              title={previewDeck.filename}
-              className="pdf-frame"
-            />
-          </div>
-        </div>
+      {previewDeck && status === 'chatting' && (
+        <DeckViewerModal
+          deck={previewDeck}
+          fetchDeckBytes={onFetchDeckBytes}
+          onClose={() => setPreviewDeck(null)}
+        />
       )}
     </div>
   );
