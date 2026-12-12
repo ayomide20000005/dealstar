@@ -83,10 +83,15 @@ async function handleDeckUpload(request: Request, env: Env): Promise<Response> {
     return Response.json({ error: 'Invalid upload payload.' }, { status: 400 });
   }
 
-  const file = formData.get('file');
-  if (!(file instanceof File)) {
+  const rawFile = formData.get('file') as unknown;
+  if (
+    !rawFile ||
+    typeof rawFile === 'string' ||
+    typeof (rawFile as File).arrayBuffer !== 'function'
+  ) {
     return Response.json({ error: 'No PDF file provided.' }, { status: 400 });
   }
+  const file = rawFile as File;
 
   if (file.size === 0) {
     return Response.json({ error: 'File is empty.' }, { status: 400 });

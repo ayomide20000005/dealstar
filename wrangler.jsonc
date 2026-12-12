@@ -1,0 +1,38 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "dealstar",
+  "main": "src/worker/index.ts",
+  "compatibility_date": "2025-02-14",
+  "assets": {
+    "directory": "./dist/client",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application"
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "MATCHMAKER",
+        "class_name": "MatchmakerDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["MatchmakerDO"]
+    }
+  ],
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "dealstar-db",
+      "database_id": "2f48e0c2-f77e-417f-bfc1-d878a97a2ebb"
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "DECKS_BUCKET",
+      "bucket_name": "dealstar-decks"
+    }
+  ]
+}

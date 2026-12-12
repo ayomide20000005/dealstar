@@ -16,6 +16,7 @@ build/
 .next/
 out/
 coverage/
+.wrangler/
 
 # Logs
 *.log
