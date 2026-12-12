@@ -7,7 +7,6 @@ import type {
 } from '../shared/protocol';
 import { ChatView, type ChatItem, type ChatStatus } from './components/ChatView';
 import { HomeView } from './components/HomeView';
-import { RoleSelectView } from './components/RoleSelectView';
 
 const MAX_DECK_BYTES = 10 * 1024 * 1024;
 const ALLOWED_EXTENSIONS = ['.pdf', '.docx'];
@@ -23,7 +22,7 @@ function getWsUrl(): string {
 }
 
 export function App() {
-  const [view, setView] = useState<'home' | 'role' | 'chat'>('home');
+  const [view, setView] = useState<'home' | 'chat'>('home');
   const [userRole, setUserRole] = useState<UserRole | null>(null);
   const [status, setStatus] = useState<ChatStatus>('connecting');
   const [partnerRole, setPartnerRole] = useState<UserRole | null>(null);
@@ -210,20 +209,15 @@ export function App() {
   }, [closeSocket]);
 
   const handleStart = () => {
-    setView('role');
-  };
-
-  const handleSelectRole = (role: UserRole) => {
-    setUserRole(role);
+    if (!userRole) return;
     setView('chat');
-    connectAndSearch(role);
+    connectAndSearch(userRole);
   };
 
   const handleExit = () => {
     sendWs({ type: 'leave' });
     closeSocket();
     userRoleRef.current = null;
-    setUserRole(null);
     setView('home');
     setItems([]);
     setPartnerRole(null);
@@ -374,11 +368,13 @@ export function App() {
   );
 
   if (view === 'home') {
-    return <HomeView onStart={handleStart} />;
-  }
-
-  if (view === 'role') {
-    return <RoleSelectView onSelect={handleSelectRole} />;
+    return (
+      <HomeView
+        selectedRole={userRole}
+        onSelectRole={setUserRole}
+        onStart={handleStart}
+      />
+    );
   }
 
   return (

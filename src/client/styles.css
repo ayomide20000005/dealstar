@@ -61,10 +61,12 @@ input {
 }
 
 .home-card {
+  width: 100%;
+  max-width: 520px;
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 32px;
+  gap: 28px;
 }
 
 .home-brand {
@@ -92,12 +94,17 @@ input {
   transition: transform 0.12s ease, opacity 0.15s ease;
 }
 
-.btn-start:hover {
+.btn-start:hover:not(:disabled) {
   opacity: 0.88;
 }
 
-.btn-start:active {
+.btn-start:active:not(:disabled) {
   transform: scale(0.98);
+}
+
+.btn-start:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
 }
 
 /* Role Selection */
@@ -125,8 +132,19 @@ input {
 }
 
 .role-option:hover {
-  border-color: var(--text);
+  border-color: #737373;
   background: #fdfdfd;
+}
+
+.role-option-selected,
+.role-option-selected:hover {
+  border-color: var(--text);
+  background: #111111;
+  color: #ffffff;
+}
+
+.role-option-selected .role-option-sub {
+  color: #d4d4d4;
 }
 
 .role-option:active {
