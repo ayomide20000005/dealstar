@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import * as pdfjsLib from 'pdfjs-dist';
-import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.js?url';
 import mammoth from 'mammoth';
 import type { DeckAttachment } from '../../shared/protocol';
 
@@ -235,7 +235,6 @@ export function DeckViewerModal({
         if (!ctx) return;
 
         renderTask = page.render({
-          canvas,
           canvasContext: ctx,
           viewport,
           transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : undefined,
@@ -247,9 +246,17 @@ export function DeckViewerModal({
           setRendering(false);
           body.scrollTop = 0;
         }
-      } catch {
+      } catch (err) {
         if (!cancelled) {
           setRendering(false);
+          const name = err instanceof Error ? err.name : '';
+          if (name !== 'RenderingCancelledException') {
+            setError(
+              err instanceof Error
+                ? `Could not render slide: ${err.message}`
+                : 'Could not render this PDF slide.'
+            );
+          }
         }
       }
     }

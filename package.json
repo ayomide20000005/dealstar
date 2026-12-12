@@ -12,7 +12,7 @@
   },
   "dependencies": {
     "mammoth": "^1.13.1",
-    "pdfjs-dist": "^6.5.438",
+    "pdfjs-dist": "^3.11.174",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },
