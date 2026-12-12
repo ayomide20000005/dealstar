@@ -1,5 +1,6 @@
 import { getCountryName } from './country';
 import {
+  hashIp,
   signToken,
   verifyToken,
   type DeckTokenPayload,
@@ -329,12 +330,33 @@ export default {
         return new Response('Expected WebSocket upgrade.', { status: 426 });
       }
 
+      const rawIp = request.headers.get('CF-Connecting-IP') || 'unknown';
+      const ipHash = await hashIp(rawIp, getSecret(env));
+
+      // Check 24h abuse reports for this hashed IP (raw IP is never stored)
+      if (rawIp !== 'unknown') {
+        const since = Date.now() - 1000 * 60 * 60 * 24;
+        const countRow = await env.DB.prepare(
+          'SELECT COUNT(*) as cnt FROM user_reports WHERE reported_ip_hash = ? AND created_at > ?'
+        )
+          .bind(ipHash, since)
+          .first<{ cnt: number }>()
+          .catch(() => null);
+
+        if (countRow && countRow.cnt >= 3) {
+          return new Response('Temporarily restricted due to reports.', {
+            status: 429,
+          });
+        }
+      }
+
       const country = getCountryName(request.cf);
       const sessionId = crypto.randomUUID();
 
       const headers = new Headers(request.headers);
       headers.set('X-User-Country', country);
       headers.set('X-Session-Id', sessionId);
+      headers.set('X-Ip-Hash', ipHash);
 
       const stub = getMatchmakerStub(env);
       return stub.fetch(new Request(request.url, { headers, method: request.method }));

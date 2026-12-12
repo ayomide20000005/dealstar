@@ -13,11 +13,15 @@ export interface Env {
 interface SessionAttachment {
   sessionId: string;
   country: string;
+  ipHash: string;
   role: UserRole | null;
   status: 'idle' | 'waiting' | 'chatting';
   roomId: string | null;
   partnerSessionId: string | null;
   queuedAt: number | null;
+  contactOffer: string | null;
+  msgWindowStart: number;
+  msgCount: number;
 }
 
 interface BroadcastDeckRequest {
@@ -103,6 +107,7 @@ export class MatchmakerDO extends DurableObject<Env> {
 
     const sessionId = request.headers.get('X-Session-Id') || crypto.randomUUID();
     const country = request.headers.get('X-User-Country') || 'Unknown';
+    const ipHash = request.headers.get('X-Ip-Hash') || '';
 
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
@@ -112,11 +117,15 @@ export class MatchmakerDO extends DurableObject<Env> {
     const attachment: SessionAttachment = {
       sessionId,
       country,
+      ipHash,
       role: null,
       status: 'idle',
       roomId: null,
       partnerSessionId: null,
       queuedAt: null,
+      contactOffer: null,
+      msgWindowStart: 0,
+      msgCount: 0,
     };
     this.setAttachment(server, attachment);
 
@@ -183,6 +192,20 @@ export class MatchmakerDO extends DurableObject<Env> {
         const text = typeof msg.text === 'string' ? msg.text.trim() : '';
         if (!text || text.length > MAX_MESSAGE_LENGTH) return;
 
+        // Lightweight spam throttle: max 10 messages per 5 seconds
+        const now = Date.now();
+        if (now - att.msgWindowStart > 5000) {
+          att.msgWindowStart = now;
+          att.msgCount = 1;
+        } else {
+          att.msgCount += 1;
+          if (att.msgCount > 10) {
+            this.send(ws, { type: 'error', message: 'Slow down a bit.' });
+            return;
+          }
+        }
+        this.setAttachment(ws, att);
+
         const partnerWs = this.findSocketBySessionId(att.partnerSessionId);
         if (!partnerWs) {
           this.leaveCurrentRoom(ws, att, false);
@@ -191,7 +214,7 @@ export class MatchmakerDO extends DurableObject<Env> {
         }
 
         const id = crypto.randomUUID();
-        const timestamp = Date.now();
+        const timestamp = now;
 
         this.send(partnerWs, {
           type: 'message',
@@ -207,6 +230,64 @@ export class MatchmakerDO extends DurableObject<Env> {
           text,
           timestamp,
         });
+        break;
+      }
+
+      case 'contact_offer': {
+        if (att.status !== 'chatting' || !att.partnerSessionId || !att.roomId) return;
+        const contact = typeof msg.contact === 'string' ? msg.contact.trim() : '';
+        if (!contact || contact.length > 200) {
+          this.send(ws, { type: 'error', message: 'Enter valid contact info (max 200 characters).' });
+          return;
+        }
+
+        const partnerWs = this.findSocketBySessionId(att.partnerSessionId);
+        const partnerAtt = partnerWs ? this.getAttachment(partnerWs) : null;
+        if (!partnerWs || !partnerAtt || partnerAtt.roomId !== att.roomId) {
+          this.leaveCurrentRoom(ws, att, false);
+          this.send(ws, { type: 'stranger_left' });
+          return;
+        }
+
+        att.contactOffer = contact;
+        this.setAttachment(ws, att);
+
+        if (partnerAtt.contactOffer) {
+          // Mutual consent reached: reveal both contacts simultaneously
+          this.send(ws, {
+            type: 'contact_revealed',
+            partnerContact: partnerAtt.contactOffer,
+          });
+          this.send(partnerWs, {
+            type: 'contact_revealed',
+            partnerContact: att.contactOffer,
+          });
+        } else {
+          this.send(ws, { type: 'contact_waiting' });
+          this.send(partnerWs, { type: 'contact_requested' });
+        }
+        break;
+      }
+
+      case 'report': {
+        if (att.status !== 'chatting' || !att.partnerSessionId || !att.roomId) return;
+        const roomId = att.roomId;
+        const partnerWs = this.findSocketBySessionId(att.partnerSessionId);
+        const partnerAtt = partnerWs ? this.getAttachment(partnerWs) : null;
+
+        if (partnerAtt && partnerAtt.ipHash) {
+          this.ctx.waitUntil(
+            this.env.DB.prepare(
+              'INSERT INTO user_reports (id, reported_ip_hash, room_id, created_at) VALUES (?, ?, ?, ?)'
+            )
+              .bind(crypto.randomUUID(), partnerAtt.ipHash, roomId, Date.now())
+              .run()
+              .catch(() => {})
+          );
+        }
+
+        this.leaveCurrentRoom(ws, att, true);
+        this.send(ws, { type: 'reported' });
         break;
       }
 
@@ -268,6 +349,7 @@ export class MatchmakerDO extends DurableObject<Env> {
     att.roomId = null;
     att.partnerSessionId = null;
     att.queuedAt = null;
+    att.contactOffer = null;
     this.setAttachment(ws, att);
 
     if (roomId) {
@@ -291,6 +373,7 @@ export class MatchmakerDO extends DurableObject<Env> {
           partnerAtt.roomId = null;
           partnerAtt.partnerSessionId = null;
           partnerAtt.queuedAt = null;
+          partnerAtt.contactOffer = null;
           this.setAttachment(partnerWs, partnerAtt);
 
           if (notifyPartner) {

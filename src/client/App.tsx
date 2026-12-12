@@ -5,8 +5,9 @@ import type {
   ServerMessage,
   UserRole,
 } from '../shared/protocol';
-import { ChatView, type ChatItem, type ChatStatus } from './components/ChatView';
+import { ChatView, type ChatItem, type ChatStatus, type ContactState } from './components/ChatView';
 import { HomeView } from './components/HomeView';
+import { playMatchChime, playMessagePing, unlockAudio } from './sound';
 
 const MAX_DECK_BYTES = 10 * 1024 * 1024;
 const ALLOWED_EXTENSIONS = ['.pdf', '.docx'];
@@ -31,13 +32,31 @@ export function App() {
   const [strangerTyping, setStrangerTyping] = useState(false);
   const [uploadingDeck, setUploadingDeck] = useState(false);
   const [errorNotice, setErrorNotice] = useState<string | null>(null);
+  const [contactState, setContactState] = useState<ContactState>('idle');
+  const [muted, setMuted] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('dealstar_muted') === '1';
+    } catch {
+      return false;
+    }
+  });
 
   const wsRef = useRef<WebSocket | null>(null);
   const roomTokenRef = useRef<string | null>(null);
   const userRoleRef = useRef<UserRole | null>(null);
+  const mutedRef = useRef<boolean>(muted);
   const pingIntervalRef = useRef<number | null>(null);
   const lastPongRef = useRef<number>(Date.now());
   const errorTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    mutedRef.current = muted;
+    try {
+      window.localStorage.setItem('dealstar_muted', muted ? '1' : '0');
+    } catch {
+      // Ignore storage errors
+    }
+  }, [muted]);
 
   const showError = useCallback((message: string) => {
     setErrorNotice(message);
@@ -79,6 +98,7 @@ export function App() {
     (reason?: string) => {
       closeSocket();
       setStrangerTyping(false);
+      setContactState('idle');
       setStatus('ended');
       setItems((prev) => {
         const hadDecks = prev.some((item) => item.kind === 'deck');
@@ -150,6 +170,7 @@ export function App() {
             setStatus('searching');
             setPartnerRole(null);
             setPartnerCountry(null);
+            setContactState('idle');
             setItems([]);
             setStrangerTyping(false);
             break;
@@ -159,7 +180,14 @@ export function App() {
             setStatus('chatting');
             setPartnerRole(msg.partnerRole);
             setPartnerCountry(msg.partnerCountry);
+            setContactState('idle');
             setStrangerTyping(false);
+            if (!mutedRef.current) {
+              playMatchChime();
+            }
+            if (document.hidden) {
+              document.title = '● Match found — Dealstar';
+            }
             const roleLabel = msg.partnerRole === 'founder' ? 'Founder' : 'Investor';
             setItems([
               {
@@ -172,6 +200,12 @@ export function App() {
           }
         case 'message': {
           setStrangerTyping(false);
+          if (msg.sender === 'stranger' && document.hidden) {
+            if (!mutedRef.current) {
+              playMessagePing();
+            }
+            document.title = '● New message — Dealstar';
+          }
           setItems((prev) => [
             ...prev,
             {
@@ -185,6 +219,12 @@ export function App() {
           break;
         }
         case 'deck': {
+          if (msg.sender === 'stranger' && document.hidden) {
+            if (!mutedRef.current) {
+              playMessagePing();
+            }
+            document.title = '● Pitch deck shared — Dealstar';
+          }
           setItems((prev) => [
             ...prev,
             {
@@ -201,9 +241,45 @@ export function App() {
           setStrangerTyping(msg.isTyping);
           break;
         }
+        case 'contact_waiting': {
+          setContactState('waiting');
+          break;
+        }
+        case 'contact_requested': {
+          setContactState((prev) => (prev === 'revealed' ? 'revealed' : 'requested'));
+          break;
+        }
+        case 'contact_revealed': {
+          setContactState('revealed');
+          setItems((prev) => [
+            ...prev,
+            {
+              kind: 'contact',
+              id: `contact-${Date.now()}`,
+              contact: msg.partnerContact,
+            },
+          ]);
+          break;
+        }
+        case 'reported': {
+          roomTokenRef.current = null;
+          setStrangerTyping(false);
+          setContactState('idle');
+          setStatus('ended');
+          setItems((prev) => [
+            ...prev.filter((item) => item.kind !== 'deck'),
+            {
+              kind: 'system',
+              id: `reported-${Date.now()}`,
+              text: 'User reported and chat ended.',
+            },
+          ]);
+          break;
+        }
         case 'stranger_left': {
           roomTokenRef.current = null;
           setStrangerTyping(false);
+          setContactState('idle');
           setStatus('ended');
           // Immediately wipe all shared pitch decks from the chat screen
           setItems((prev) => prev.filter((item) => item.kind !== 'deck'));
@@ -241,6 +317,9 @@ export function App() {
     };
 
     const handleVisibility = () => {
+      if (!document.hidden) {
+        document.title = 'Dealstar';
+      }
       if (!navigator.onLine && wsRef.current) {
         wipeOnConnectionLost('Network offline. Shared documents were wiped.');
         return;
@@ -269,6 +348,7 @@ export function App() {
 
   const handleStart = () => {
     if (!userRole) return;
+    unlockAudio();
     setView('chat');
     connectAndSearch(userRole);
   };
@@ -277,15 +357,19 @@ export function App() {
     sendWs({ type: 'leave' });
     closeSocket();
     userRoleRef.current = null;
+    document.title = 'Dealstar';
     setView('home');
     setItems([]);
     setPartnerRole(null);
     setPartnerCountry(null);
+    setContactState('idle');
     setStrangerTyping(false);
     setErrorNotice(null);
   };
 
   const handleNext = useCallback(() => {
+    unlockAudio();
+    document.title = 'Dealstar';
     const activeRole = userRoleRef.current;
     const ws = wsRef.current;
     if (!ws || ws.readyState !== WebSocket.OPEN) {
@@ -297,11 +381,23 @@ export function App() {
     roomTokenRef.current = null;
     setPartnerRole(null);
     setPartnerCountry(null);
+    setContactState('idle');
     setItems([]);
     setStrangerTyping(false);
     setStatus('searching');
     ws.send(JSON.stringify({ type: 'next' } satisfies ClientMessage));
   }, [connectAndSearch]);
+
+  const handleOfferContact = useCallback(
+    (contact: string) => {
+      sendWs({ type: 'contact_offer', contact });
+    },
+    [sendWs]
+  );
+
+  const handleReport = useCallback(() => {
+    sendWs({ type: 'report' });
+  }, [sendWs]);
 
   const handleSendMessage = useCallback(
     (text: string) => {
@@ -446,10 +542,15 @@ export function App() {
       strangerTyping={strangerTyping}
       uploadingDeck={uploadingDeck}
       errorNotice={errorNotice}
+      contactState={contactState}
+      muted={muted}
+      onToggleMute={() => setMuted((m) => !m)}
       onSendMessage={handleSendMessage}
       onTyping={handleTyping}
       onUploadDeck={handleUploadDeck}
       onFetchDeckBytes={handleFetchDeckBytes}
+      onOfferContact={handleOfferContact}
+      onReport={handleReport}
       onNext={handleNext}
       onExit={handleExit}
     />

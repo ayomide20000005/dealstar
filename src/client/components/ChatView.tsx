@@ -3,6 +3,8 @@ import type { DeckAttachment, UserRole } from '../../shared/protocol';
 import { DeckViewerModal } from './DeckViewerModal';
 import { Logo } from './Logo';
 
+export type ContactState = 'idle' | 'waiting' | 'requested' | 'revealed';
+
 export type ChatItem =
   | {
       kind: 'message';
@@ -17,6 +19,11 @@ export type ChatItem =
       sender: 'you' | 'stranger';
       deck: DeckAttachment;
       timestamp: number;
+    }
+  | {
+      kind: 'contact';
+      id: string;
+      contact: string;
     }
   | {
       kind: 'system';
@@ -35,10 +42,15 @@ interface ChatViewProps {
   strangerTyping: boolean;
   uploadingDeck: boolean;
   errorNotice: string | null;
+  contactState: ContactState;
+  muted: boolean;
+  onToggleMute: () => void;
   onSendMessage: (text: string) => void;
   onTyping: (isTyping: boolean) => void;
   onUploadDeck: (file: File) => void;
   onFetchDeckBytes: (deck: DeckAttachment) => Promise<ArrayBuffer>;
+  onOfferContact: (contact: string) => void;
+  onReport: () => void;
   onNext: () => void;
   onExit: () => void;
 }
@@ -64,15 +76,24 @@ export function ChatView({
   strangerTyping,
   uploadingDeck,
   errorNotice,
+  contactState,
+  muted,
+  onToggleMute,
   onSendMessage,
   onTyping,
   onUploadDeck,
   onFetchDeckBytes,
+  onOfferContact,
+  onReport,
   onNext,
   onExit,
 }: ChatViewProps) {
   const [draft, setDraft] = useState('');
   const [previewDeck, setPreviewDeck] = useState<DeckAttachment | null>(null);
+  const [showContactForm, setShowContactForm] = useState(false);
+  const [contactDraft, setContactDraft] = useState('');
+  const [confirmReport, setConfirmReport] = useState(false);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -89,8 +110,11 @@ export function ChatView({
     if (status === 'chatting') {
       inputRef.current?.focus();
     } else {
-      // Immediately close any open document viewer when the chat ends or skips
+      // Immediately close any open viewer / popovers when chat ends or skips
       setPreviewDeck(null);
+      setShowContactForm(false);
+      setContactDraft('');
+      setConfirmReport(false);
     }
   }, [status]);
 
@@ -190,19 +214,163 @@ export function ChatView({
           <span>Dealstar</span>
         </button>
 
-        <div className="header-country" aria-live="polite">
-          <span
-            className={`status-dot ${
-              status === 'chatting'
-                ? 'dot-live'
-                : status === 'searching' || status === 'connecting'
-                  ? 'dot-searching'
-                  : 'dot-ended'
-            }`}
-          />
-          <span>{headerStatusText}</span>
+        <div className="header-right">
+          <div className="header-country" aria-live="polite">
+            <span
+              className={`status-dot ${
+                status === 'chatting'
+                  ? 'dot-live'
+                  : status === 'searching' || status === 'connecting'
+                    ? 'dot-searching'
+                    : 'dot-ended'
+              }`}
+            />
+            <span className="header-country-text">{headerStatusText}</span>
+          </div>
+
+          <div className="header-actions">
+            {canInteract && contactState !== 'revealed' && (
+              <button
+                type="button"
+                className={`icon-btn ${contactState === 'requested' ? 'icon-btn-highlight' : ''}`}
+                title="Share contact (mutual)"
+                aria-label="Share contact"
+                onClick={() => {
+                  setConfirmReport(false);
+                  setShowContactForm((s) => !s);
+                }}
+              >
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
+                  <circle cx="9" cy="7" r="4" />
+                  <line x1="19" y1="8" x2="19" y2="14" />
+                  <line x1="22" y1="11" x2="16" y2="11" />
+                </svg>
+              </button>
+            )}
+
+            <button
+              type="button"
+              className="icon-btn"
+              title={muted ? 'Unmute notifications' : 'Mute notifications'}
+              aria-label={muted ? 'Unmute notifications' : 'Mute notifications'}
+              onClick={onToggleMute}
+            >
+              {muted ? (
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+                  <line x1="23" y1="9" x2="17" y2="15" />
+                  <line x1="17" y1="9" x2="23" y2="15" />
+                </svg>
+              ) : (
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+                  <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+                </svg>
+              )}
+            </button>
+
+            {canInteract && (
+              <button
+                type="button"
+                className="icon-btn icon-btn-danger"
+                title="Report user"
+                aria-label="Report user"
+                onClick={() => {
+                  setShowContactForm(false);
+                  setConfirmReport((r) => !r);
+                }}
+              >
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z" />
+                  <line x1="4" y1="22" x2="4" y2="15" />
+                </svg>
+              </button>
+            )}
+          </div>
         </div>
       </header>
+
+      {canInteract && contactState === 'requested' && !showContactForm && (
+        <div className="action-banner">
+          <span>Partner wants to exchange contact info.</span>
+          <button
+            type="button"
+            className="banner-btn banner-btn-primary"
+            onClick={() => setShowContactForm(true)}
+          >
+            Share yours
+          </button>
+        </div>
+      )}
+
+      {canInteract && contactState === 'waiting' && !showContactForm && (
+        <div className="action-banner">
+          <span>Contact offered. Waiting for partner to share theirs…</span>
+        </div>
+      )}
+
+      {canInteract && showContactForm && (
+        <form
+          className="action-banner action-banner-form"
+          onSubmit={(e) => {
+            e.preventDefault();
+            const val = contactDraft.trim();
+            if (!val) return;
+            onOfferContact(val);
+            setShowContactForm(false);
+          }}
+        >
+          <input
+            type="text"
+            className="banner-input"
+            placeholder="Email, LinkedIn, or WhatsApp…"
+            value={contactDraft}
+            onChange={(e) => setContactDraft(e.target.value)}
+            maxLength={200}
+            autoFocus
+          />
+          <button
+            type="submit"
+            className="banner-btn banner-btn-primary"
+            disabled={contactDraft.trim().length === 0}
+          >
+            Share
+          </button>
+          <button
+            type="button"
+            className="banner-btn"
+            onClick={() => setShowContactForm(false)}
+          >
+            Cancel
+          </button>
+        </form>
+      )}
+
+      {canInteract && confirmReport && (
+        <div className="action-banner action-banner-danger">
+          <span>Report this user and end chat?</span>
+          <div className="banner-actions">
+            <button
+              type="button"
+              className="banner-btn banner-btn-danger"
+              onClick={() => {
+                setConfirmReport(false);
+                onReport();
+              }}
+            >
+              Report
+            </button>
+            <button
+              type="button"
+              className="banner-btn"
+              onClick={() => setConfirmReport(false)}
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
 
       <main className="chat-messages">
         {status === 'searching' || status === 'connecting' ? (
@@ -217,6 +385,30 @@ export function ChatView({
         ) : (
           <div className="messages-list">
             {items.map((item) => {
+              if (item.kind === 'contact') {
+                return (
+                  <div key={item.id} className="contact-card">
+                    <div className="contact-card-info">
+                      <span className="contact-card-label">
+                        {partnerRoleLabel || 'Partner'}&apos;s contact
+                      </span>
+                      <span className="contact-card-value">{item.contact}</span>
+                    </div>
+                    <button
+                      type="button"
+                      className="banner-btn"
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(item.contact);
+                        setCopiedId(item.id);
+                        window.setTimeout(() => setCopiedId(null), 2000);
+                      }}
+                    >
+                      {copiedId === item.id ? 'Copied' : 'Copy'}
+                    </button>
+                  </div>
+                );
+              }
+
               if (item.kind === 'system') {
                 return (
                   <div key={item.id} className="system-line">

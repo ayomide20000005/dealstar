@@ -13,6 +13,8 @@ export type ClientMessage =
   | { type: 'find'; role: UserRole }
   | { type: 'message'; text: string }
   | { type: 'typing'; isTyping: boolean }
+  | { type: 'contact_offer'; contact: string }
+  | { type: 'report' }
   | { type: 'next' }
   | { type: 'leave' }
   | { type: 'ping' };
@@ -42,6 +44,10 @@ export type ServerMessage =
       timestamp: number;
     }
   | { type: 'typing'; isTyping: boolean }
+  | { type: 'contact_waiting' }
+  | { type: 'contact_requested' }
+  | { type: 'contact_revealed'; partnerContact: string }
+  | { type: 'reported' }
   | { type: 'stranger_left' }
   | { type: 'pong' }
   | { type: 'error'; message: string };
