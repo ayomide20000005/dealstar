@@ -1,6 +1,7 @@
 export interface DeckAttachment {
   id: string;
   filename: string;
+  contentType: string;
   sizeBytes: number;
   previewUrl: string;
   downloadUrl: string;

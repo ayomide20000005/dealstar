@@ -9,8 +9,21 @@ import { MatchmakerDO, type Env } from './matchmaker';
 
 export { MatchmakerDO };
 
-const MAX_PDF_BYTES = 10 * 1024 * 1024; // 10 MB
+const MAX_DECK_BYTES = 10 * 1024 * 1024; // 10 MB
 const DECK_LINK_TTL_MS = 1000 * 60 * 15; // 15 minutes
+
+type AllowedDocType = {
+  ext: '.pdf' | '.doc' | '.docx';
+  mime: string;
+};
+
+const ALLOWED_MIME_TYPES = new Set([
+  'application/pdf',
+  'application/msword',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/octet-stream',
+  '',
+]);
 
 function getSecret(env: Env): string {
   return env.SIGNING_SECRET || 'dealstar-default-ephemeral-signing-key';
@@ -21,15 +34,15 @@ function getMatchmakerStub(env: Env): DurableObjectStub<MatchmakerDO> {
   return env.MATCHMAKER.get(id);
 }
 
-function sanitizeFilename(name: string): string {
-  const base = name.split(/[/\\]/).pop() || 'pitch-deck.pdf';
+function sanitizeFilename(name: string, ext: '.pdf' | '.doc' | '.docx'): string {
+  const base = name.split(/[/\\]/).pop() || `pitch-deck${ext}`;
   const cleaned = base.replace(/[^a-zA-Z0-9._\- ]/g, '_').trim();
-  const safe = cleaned.length > 0 ? cleaned.slice(0, 120) : 'pitch-deck.pdf';
-  return safe.toLowerCase().endsWith('.pdf') ? safe : `${safe}.pdf`;
+  const safe = cleaned.length > 0 ? cleaned.slice(0, 120) : `pitch-deck${ext}`;
+  return safe.toLowerCase().endsWith(ext) ? safe : `${safe}${ext}`;
 }
 
 function hasPdfMagicBytes(bytes: Uint8Array): boolean {
-  // "%PDF-" in ASCII: 0x25 0x50 0x44 0x46 0x2D
+  // "%PDF-"
   return (
     bytes.length >= 5 &&
     bytes[0] === 0x25 &&
@@ -38,6 +51,68 @@ function hasPdfMagicBytes(bytes: Uint8Array): boolean {
     bytes[3] === 0x46 &&
     bytes[4] === 0x2d
   );
+}
+
+function hasDocMagicBytes(bytes: Uint8Array): boolean {
+  // OLE2 Compound Document: D0 CF 11 E0 A1 B1 1A E1
+  return (
+    bytes.length >= 8 &&
+    bytes[0] === 0xd0 &&
+    bytes[1] === 0xcf &&
+    bytes[2] === 0x11 &&
+    bytes[3] === 0xe0 &&
+    bytes[4] === 0xa1 &&
+    bytes[5] === 0xb1 &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0xe1
+  );
+}
+
+function hasDocxMagicBytes(bytes: Uint8Array): boolean {
+  // ZIP header: PK\x03\x04
+  if (
+    bytes.length < 30 ||
+    bytes[0] !== 0x50 ||
+    bytes[1] !== 0x4b ||
+    bytes[2] !== 0x03 ||
+    bytes[3] !== 0x04
+  ) {
+    return false;
+  }
+  // Verify OOXML Word structure marker ("word/" or "[Content_Types].xml")
+  const sample = new TextDecoder('latin1').decode(bytes.subarray(0, Math.min(bytes.length, 65536)));
+  return sample.includes('word/') || sample.includes('[Content_Types].xml');
+}
+
+function detectAllowedDocument(
+  filename: string,
+  mimeType: string,
+  bytes: Uint8Array
+): AllowedDocType | null {
+  const lower = filename.toLowerCase();
+  const mime = (mimeType || '').toLowerCase();
+
+  // Explicitly reject images and disallowed MIME types
+  if (mime.startsWith('image/') || !ALLOWED_MIME_TYPES.has(mime)) {
+    return null;
+  }
+
+  if (lower.endsWith('.pdf') && hasPdfMagicBytes(bytes)) {
+    return { ext: '.pdf', mime: 'application/pdf' };
+  }
+
+  if (lower.endsWith('.doc') && hasDocMagicBytes(bytes)) {
+    return { ext: '.doc', mime: 'application/msword' };
+  }
+
+  if (lower.endsWith('.docx') && hasDocxMagicBytes(bytes)) {
+    return {
+      ext: '.docx',
+      mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    };
+  }
+
+  return null;
 }
 
 async function verifyRoomAuth(
@@ -97,42 +172,31 @@ async function handleDeckUpload(request: Request, env: Env): Promise<Response> {
     return Response.json({ error: 'File is empty.' }, { status: 400 });
   }
 
-  if (file.size > MAX_PDF_BYTES) {
+  if (file.size > MAX_DECK_BYTES) {
     return Response.json(
       { error: 'Pitch deck must be 10 MB or smaller.' },
       { status: 413 }
     );
   }
 
-  const lowerName = file.name.toLowerCase();
-  if (
-    file.type &&
-    file.type !== 'application/pdf' &&
-    file.type !== 'application/octet-stream'
-  ) {
-    return Response.json({ error: 'Only PDF files are allowed.' }, { status: 415 });
-  }
-  if (!lowerName.endsWith('.pdf') && file.type !== 'application/pdf') {
-    return Response.json({ error: 'Only PDF files are allowed.' }, { status: 415 });
-  }
-
   const buffer = await file.arrayBuffer();
   const bytes = new Uint8Array(buffer);
-  if (!hasPdfMagicBytes(bytes)) {
+  const docType = detectAllowedDocument(file.name, file.type, bytes);
+  if (!docType) {
     return Response.json(
-      { error: 'Invalid PDF file format.' },
+      { error: 'Only PDF, DOC, or DOCX pitch deck documents are allowed.' },
       { status: 415 }
     );
   }
 
   const deckId = crypto.randomUUID();
-  const filename = sanitizeFilename(file.name);
-  const r2Key = `decks/${auth.roomId}/${deckId}.pdf`;
+  const filename = sanitizeFilename(file.name, docType.ext);
+  const r2Key = `decks/${auth.roomId}/${deckId}${docType.ext}`;
   const createdAt = Date.now();
 
   await env.DECKS_BUCKET.put(r2Key, bytes, {
     httpMetadata: {
-      contentType: 'application/pdf',
+      contentType: docType.mime,
     },
     customMetadata: {
       roomId: auth.roomId,
@@ -149,7 +213,7 @@ async function handleDeckUpload(request: Request, env: Env): Promise<Response> {
       auth.roomId,
       auth.sessionId,
       filename,
-      'application/pdf',
+      docType.mime,
       bytes.byteLength,
       r2Key,
       createdAt
@@ -165,6 +229,7 @@ async function handleDeckUpload(request: Request, env: Env): Promise<Response> {
       uploaderSessionId: auth.sessionId,
       deckId,
       filename,
+      contentType: docType.mime,
       sizeBytes: bytes.byteLength,
       createdAt,
     }),
@@ -174,6 +239,7 @@ async function handleDeckUpload(request: Request, env: Env): Promise<Response> {
     ok: true,
     deckId,
     filename,
+    contentType: docType.mime,
     sizeBytes: bytes.byteLength,
   });
 }
@@ -195,13 +261,14 @@ async function handleDeckFetch(
   }
 
   const row = await env.DB.prepare(
-    'SELECT id, room_id, filename, r2_key, size_bytes FROM pitch_decks WHERE id = ?'
+    'SELECT id, room_id, filename, content_type, r2_key, size_bytes FROM pitch_decks WHERE id = ?'
   )
     .bind(deckId)
     .first<{
       id: string;
       room_id: string;
       filename: string;
+      content_type: string;
       r2_key: string;
       size_bytes: number;
     }>();
@@ -215,11 +282,12 @@ async function handleDeckFetch(
     return new Response('Document not found in storage.', { status: 404 });
   }
 
-  const isDownload = url.searchParams.get('download') === '1';
+  const isPdf = row.content_type === 'application/pdf';
+  const isDownload = url.searchParams.get('download') === '1' || !isPdf;
   const disposition = isDownload ? 'attachment' : 'inline';
 
   const headers = new Headers();
-  headers.set('Content-Type', 'application/pdf');
+  headers.set('Content-Type', row.content_type || 'application/octet-stream');
   headers.set(
     'Content-Disposition',
     `${disposition}; filename="${row.filename.replace(/"/g, '')}"`

@@ -46,6 +46,20 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function getDocBadge(filename: string, contentType: string): string {
+  const lower = filename.toLowerCase();
+  if (lower.endsWith('.docx') || contentType.includes('wordprocessingml')) return 'DOCX';
+  if (lower.endsWith('.doc') || contentType === 'application/msword') return 'DOC';
+  return 'PDF';
+}
+
+function isPdfDeck(deck: DeckAttachment): boolean {
+  return (
+    deck.contentType === 'application/pdf' ||
+    deck.filename.toLowerCase().endsWith('.pdf')
+  );
+}
+
 export function ChatView({
   status,
   partnerCountry,
@@ -221,6 +235,8 @@ export function ChatView({
 
               if (item.kind === 'deck') {
                 const isYou = item.sender === 'you';
+                const badge = getDocBadge(item.deck.filename, item.deck.contentType);
+                const canPreview = isPdfDeck(item.deck);
                 return (
                   <div
                     key={item.id}
@@ -228,7 +244,7 @@ export function ChatView({
                   >
                     <div className="deck-card">
                       <div className="deck-meta">
-                        <span className="deck-badge">PDF</span>
+                        <span className="deck-badge">{badge}</span>
                         <div className="deck-info">
                           <span className="deck-name" title={item.deck.filename}>
                             {item.deck.filename}
@@ -239,13 +255,15 @@ export function ChatView({
                         </div>
                       </div>
                       <div className="deck-actions">
-                        <button
-                          type="button"
-                          className="deck-btn"
-                          onClick={() => openDeckPreview(item.deck)}
-                        >
-                          Preview
-                        </button>
+                        {canPreview && (
+                          <button
+                            type="button"
+                            className="deck-btn"
+                            onClick={() => openDeckPreview(item.deck)}
+                          >
+                            Preview
+                          </button>
+                        )}
                         <button
                           type="button"
                           className="deck-btn deck-btn-primary"
@@ -310,7 +328,7 @@ export function ChatView({
           <input
             ref={fileInputRef}
             type="file"
-            accept="application/pdf,.pdf"
+            accept=".pdf,.doc,.docx,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
             className="sr-only"
             onChange={handleFileChange}
             disabled={!canInteract || uploadingDeck}
@@ -319,8 +337,8 @@ export function ChatView({
           <button
             type="button"
             className="btn-attach"
-            title="Share PDF pitch deck (max 10 MB)"
-            aria-label="Share PDF pitch deck"
+            title="Share pitch deck (PDF, DOC, or DOCX, max 10 MB)"
+            aria-label="Share pitch deck document"
             disabled={!canInteract || uploadingDeck}
             onClick={() => fileInputRef.current?.click()}
           >

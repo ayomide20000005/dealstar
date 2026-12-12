@@ -24,6 +24,7 @@ interface BroadcastDeckRequest {
   uploaderSessionId: string;
   deckId: string;
   filename: string;
+  contentType: string;
   sizeBytes: number;
   createdAt: number;
 }
@@ -389,6 +390,7 @@ export class MatchmakerDO extends DurableObject<Env> {
       deck: {
         id: req.deckId,
         filename: req.filename,
+        contentType: req.contentType,
         sizeBytes: req.sizeBytes,
         previewUrl: `/api/decks/${req.deckId}?token=${encodeURIComponent(uploaderToken)}`,
         downloadUrl: `/api/decks/${req.deckId}?token=${encodeURIComponent(uploaderToken)}&download=1`,
@@ -415,6 +417,7 @@ export class MatchmakerDO extends DurableObject<Env> {
         deck: {
           id: req.deckId,
           filename: req.filename,
+          contentType: req.contentType,
           sizeBytes: req.sizeBytes,
           previewUrl: `/api/decks/${req.deckId}?token=${encodeURIComponent(partnerToken)}`,
           downloadUrl: `/api/decks/${req.deckId}?token=${encodeURIComponent(partnerToken)}&download=1`,

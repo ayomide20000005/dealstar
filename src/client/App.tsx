@@ -3,7 +3,14 @@ import type { ClientMessage, DeckAttachment, ServerMessage } from '../shared/pro
 import { ChatView, type ChatItem, type ChatStatus } from './components/ChatView';
 import { HomeView } from './components/HomeView';
 
-const MAX_PDF_BYTES = 10 * 1024 * 1024;
+const MAX_DECK_BYTES = 10 * 1024 * 1024;
+const ALLOWED_EXTENSIONS = ['.pdf', '.doc', '.docx'];
+const ALLOWED_MIMES = new Set([
+  'application/pdf',
+  'application/msword',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '',
+]);
 
 function getWsUrl(): string {
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -236,8 +243,11 @@ export function App() {
         return;
       }
 
-      if (!file.name.toLowerCase().endsWith('.pdf') && file.type !== 'application/pdf') {
-        showError('Only PDF pitch decks are supported.');
+      const lowerName = file.name.toLowerCase();
+      const hasValidExt = ALLOWED_EXTENSIONS.some((ext) => lowerName.endsWith(ext));
+      const mime = (file.type || '').toLowerCase();
+      if (!hasValidExt || mime.startsWith('image/') || !ALLOWED_MIMES.has(mime)) {
+        showError('Only PDF, DOC, or DOCX pitch deck documents are allowed.');
         return;
       }
 
@@ -246,7 +256,7 @@ export function App() {
         return;
       }
 
-      if (file.size > MAX_PDF_BYTES) {
+      if (file.size > MAX_DECK_BYTES) {
         showError('Pitch deck must be 10 MB or smaller.');
         return;
       }
