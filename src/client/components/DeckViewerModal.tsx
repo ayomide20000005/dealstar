@@ -40,14 +40,14 @@ function drawWatermark(
 ): void {
   ctx.save();
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  const fontSize = Math.max(12, Math.min(20, Math.round(cssWidth * 0.028)));
+  const fontSize = Math.max(11, Math.min(18, Math.round(cssWidth * 0.028)));
   ctx.font = `600 ${fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
   ctx.fillStyle = 'rgba(17, 17, 17, 0.085)';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
 
-  const stepX = Math.max(240, cssWidth * 0.55);
-  const stepY = Math.max(160, cssHeight * 0.34);
+  const stepX = Math.max(220, cssWidth * 0.55);
+  const stepY = Math.max(150, cssHeight * 0.36);
 
   for (let y = stepY * 0.4; y < cssHeight + stepY; y += stepY) {
     for (let x = stepX * 0.3; x < cssWidth + stepX; x += stepX) {
@@ -75,9 +75,10 @@ export function DeckViewerModal({
   const [docxHtml, setDocxHtml] = useState<string | null>(null);
 
   const bodyRef = useRef<HTMLDivElement | null>(null);
-  const pagesHostRef = useRef<HTMLDivElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const pdfDocRef = useRef<pdfjsLib.PDFDocumentProxy | null>(null);
   const watermarkTextRef = useRef<string>(getWatermarkText());
+  const touchStartXRef = useRef<number | null>(null);
 
   const zoom = ZOOM_STEPS[zoomIndex];
 
@@ -90,14 +91,24 @@ export function DeckViewerModal({
       ) {
         e.preventDefault();
         e.stopPropagation();
+        return;
+      }
+      if (e.key === 'ArrowRight' && pageCount > 1) {
+        setCurrentPage((p) => Math.min(pageCount, p + 1));
+      } else if (e.key === 'ArrowLeft' && pageCount > 1) {
+        setCurrentPage((p) => Math.max(1, p - 1));
       }
     };
     const blockAction = (e: Event) => {
       e.preventDefault();
     };
     const handleOffline = () => {
-      if (pagesHostRef.current) {
-        pagesHostRef.current.innerHTML = '';
+      const canvas = canvasRef.current;
+      if (canvas) {
+        const ctx = canvas.getContext('2d');
+        ctx?.clearRect(0, 0, canvas.width, canvas.height);
+        canvas.width = 0;
+        canvas.height = 0;
       }
       setDocxHtml(null);
       onClose();
@@ -113,7 +124,7 @@ export function DeckViewerModal({
       document.removeEventListener('copy', blockAction, true);
       document.removeEventListener('cut', blockAction, true);
     };
-  }, [onClose]);
+  }, [onClose, pageCount]);
 
   // Step 1: Load document bytes once
   useEffect(() => {
@@ -169,8 +180,12 @@ export function DeckViewerModal({
     return () => {
       cancelled = true;
       pdfDocRef.current = null;
-      if (pagesHostRef.current) {
-        pagesHostRef.current.innerHTML = '';
+      const canvas = canvasRef.current;
+      if (canvas) {
+        const ctx = canvas.getContext('2d');
+        ctx?.clearRect(0, 0, canvas.width, canvas.height);
+        canvas.width = 0;
+        canvas.height = 0;
       }
       if (loadingTask) {
         void loadingTask.destroy();
@@ -178,38 +193,31 @@ export function DeckViewerModal({
     };
   }, [deck, fetchDeckBytes]);
 
-  // Step 2: Render PDF pages at current zoom with proper HiDPI transform + diagonal watermark
+  // Step 2: Render ONLY the active slide onto a single canvas (fast, low RAM)
   useEffect(() => {
-    if (loading || !isPdf(deck)) return;
+    if (loading || !isPdf(deck) || pageCount === 0) return;
     const pdfDoc = pdfDocRef.current;
-    const host = pagesHostRef.current;
+    const canvas = canvasRef.current;
     const body = bodyRef.current;
-    if (!pdfDoc || !host || !body) return;
+    if (!pdfDoc || !canvas || !body) return;
 
     let cancelled = false;
-    const activeTasks: Array<{ cancel: () => void }> = [];
-    let observer: IntersectionObserver | null = null;
+    let renderTask: { cancel: () => void; promise: Promise<void> } | null = null;
 
-    async function renderPages() {
-      if (!pdfDoc || !host || !body) return;
+    async function renderSlide() {
+      if (!pdfDoc || !canvas || !body) return;
       setRendering(true);
 
-      // Wait one animation frame so layout dimensions are settled
       await new Promise((r) => window.requestAnimationFrame(r));
       if (cancelled) return;
 
-      host.innerHTML = '';
-      const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
-      const availableWidth = Math.max(body.clientWidth - 24, 260);
-      const maxFitWidth = Math.min(availableWidth, 820);
-      const watermark = watermarkTextRef.current;
+      try {
+        const page = await pdfDoc.getPage(currentPage);
+        if (cancelled) return;
 
-      const pageElements: HTMLElement[] = [];
-
-      for (let pageNum = 1; pageNum <= pdfDoc.numPages; pageNum++) {
-        if (cancelled) break;
-        const page = await pdfDoc.getPage(pageNum);
-        if (cancelled) break;
+        const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+        const availableWidth = Math.max(body.clientWidth - 20, 260);
+        const maxFitWidth = Math.min(availableWidth, 820);
 
         const baseViewport = page.getViewport({ scale: 1 });
         const fitScale = maxFitWidth / baseViewport.width;
@@ -218,84 +226,69 @@ export function DeckViewerModal({
         const cssWidth = Math.floor(viewport.width);
         const cssHeight = Math.floor(viewport.height);
 
-        const wrap = document.createElement('div');
-        wrap.className = 'viewer-page-wrap';
-        wrap.dataset.page = String(pageNum);
-
-        const canvas = document.createElement('canvas');
-        canvas.className = 'viewer-canvas';
         canvas.width = Math.floor(cssWidth * dpr);
         canvas.height = Math.floor(cssHeight * dpr);
         canvas.style.width = `${cssWidth}px`;
         canvas.style.height = `${cssHeight}px`;
-        canvas.setAttribute('draggable', 'false');
-        canvas.oncontextmenu = (ev) => ev.preventDefault();
 
         const ctx = canvas.getContext('2d');
-        if (!ctx) continue;
+        if (!ctx) return;
 
-        wrap.appendChild(canvas);
-        host.appendChild(wrap);
-        pageElements.push(wrap);
-
-        const renderTask = page.render({
+        renderTask = page.render({
           canvas,
           canvasContext: ctx,
           viewport,
           transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : undefined,
         });
-        activeTasks.push(renderTask);
 
-        try {
-          await renderTask.promise;
-          if (!cancelled) {
-            drawWatermark(ctx, cssWidth, cssHeight, dpr, watermark);
-          }
-        } catch {
-          // Cancelled during zoom/unmount
+        await renderTask.promise;
+        if (!cancelled) {
+          drawWatermark(ctx, cssWidth, cssHeight, dpr, watermarkTextRef.current);
+          setRendering(false);
+          body.scrollTop = 0;
         }
-      }
-
-      if (!cancelled) {
-        setRendering(false);
-        observer = new IntersectionObserver(
-          (entries) => {
-            let bestPage: number | null = null;
-            let bestRatio = 0;
-            for (const entry of entries) {
-              if (entry.isIntersecting && entry.intersectionRatio >= bestRatio) {
-                bestRatio = entry.intersectionRatio;
-                const p = Number((entry.target as HTMLElement).dataset.page);
-                if (!Number.isNaN(p)) bestPage = p;
-              }
-            }
-            if (bestPage !== null) {
-              setCurrentPage(bestPage);
-            }
-          },
-          { root: body, threshold: [0.25, 0.5, 0.75] }
-        );
-        pageElements.forEach((el) => observer?.observe(el));
+      } catch {
+        if (!cancelled) {
+          setRendering(false);
+        }
       }
     }
 
-    void renderPages();
+    void renderSlide();
 
     return () => {
       cancelled = true;
-      activeTasks.forEach((t) => {
+      if (renderTask) {
         try {
-          t.cancel();
+          renderTask.cancel();
         } catch {
-          // Ignore
+          // Ignore cancellation error
         }
-      });
-      observer?.disconnect();
+      }
     };
-  }, [loading, deck, zoom]);
+  }, [loading, deck, pageCount, currentPage, zoom]);
 
   const canZoomOut = zoomIndex > 0;
   const canZoomIn = zoomIndex < ZOOM_STEPS.length - 1;
+  const canPrev = currentPage > 1;
+  const canNext = currentPage < pageCount;
+
+  const handleTouchStart = (e: React.TouchEvent) => {
+    if (zoom > 1 || pageCount <= 1) return;
+    touchStartXRef.current = e.touches[0]?.clientX ?? null;
+  };
+
+  const handleTouchEnd = (e: React.TouchEvent) => {
+    if (touchStartXRef.current === null || zoom > 1 || pageCount <= 1) return;
+    const endX = e.changedTouches[0]?.clientX ?? touchStartXRef.current;
+    const delta = endX - touchStartXRef.current;
+    touchStartXRef.current = null;
+    if (delta < -50 && canNext) {
+      setCurrentPage((p) => p + 1);
+    } else if (delta > 50 && canPrev) {
+      setCurrentPage((p) => p - 1);
+    }
+  };
 
   return (
     <div
@@ -314,7 +307,7 @@ export function DeckViewerModal({
             <span className="viewer-badge">
               View only
               {pageCount > 0 ? ` · ${currentPage} / ${pageCount}` : ''}
-              {rendering ? ' · Rendering…' : ''}
+              {rendering ? ' · Loading…' : ''}
             </span>
           </div>
 
@@ -349,7 +342,12 @@ export function DeckViewerModal({
           </div>
         </div>
 
-        <div ref={bodyRef} className="viewer-body">
+        <div
+          ref={bodyRef}
+          className="viewer-body"
+          onTouchStart={handleTouchStart}
+          onTouchEnd={handleTouchEnd}
+        >
           {loading && (
             <div className="viewer-state">
               <span className="spinner" aria-hidden="true" />
@@ -364,10 +362,21 @@ export function DeckViewerModal({
           )}
 
           {isPdf(deck) ? (
-            <div
-              ref={pagesHostRef}
-              className={`viewer-pages ${zoom > 1 ? 'viewer-pages-zoomed' : ''}`}
-            />
+            !loading &&
+            !error && (
+              <div
+                className={`viewer-pages ${zoom > 1 ? 'viewer-pages-zoomed' : ''}`}
+              >
+                <div className="viewer-page-wrap">
+                  <canvas
+                    ref={canvasRef}
+                    className="viewer-canvas"
+                    draggable={false}
+                    onContextMenu={(e) => e.preventDefault()}
+                  />
+                </div>
+              </div>
+            )
           ) : (
             docxHtml !== null && (
               <div
@@ -385,6 +394,30 @@ export function DeckViewerModal({
             )
           )}
         </div>
+
+        {isPdf(deck) && pageCount > 1 && !loading && !error && (
+          <div className="viewer-footer">
+            <button
+              type="button"
+              className="deck-btn"
+              disabled={!canPrev}
+              onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+            >
+              Prev
+            </button>
+            <span className="viewer-slide-count">
+              Slide {currentPage} of {pageCount}
+            </span>
+            <button
+              type="button"
+              className="deck-btn deck-btn-primary"
+              disabled={!canNext}
+              onClick={() => setCurrentPage((p) => Math.min(pageCount, p + 1))}
+            >
+              Next
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );
