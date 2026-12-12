@@ -36,6 +36,7 @@ export function App() {
   const roomTokenRef = useRef<string | null>(null);
   const userRoleRef = useRef<UserRole | null>(null);
   const pingIntervalRef = useRef<number | null>(null);
+  const lastPongRef = useRef<number>(Date.now());
   const errorTimerRef = useRef<number | null>(null);
 
   const showError = useCallback((message: string) => {
@@ -74,6 +75,23 @@ export function App() {
     }
   }, []);
 
+  const wipeOnConnectionLost = useCallback(
+    (reason?: string) => {
+      closeSocket();
+      setStrangerTyping(false);
+      setStatus('ended');
+      setItems((prev) => {
+        const hadDecks = prev.some((item) => item.kind === 'deck');
+        const cleaned = prev.filter((item) => item.kind !== 'deck');
+        if (hadDecks && reason) {
+          showError(reason);
+        }
+        return cleaned;
+      });
+    },
+    [closeSocket, showError]
+  );
+
   const connectAndSearch = useCallback(
     (role: UserRole) => {
       closeSocket();
@@ -85,15 +103,27 @@ export function App() {
       setStrangerTyping(false);
       setErrorNotice(null);
 
+      if (!navigator.onLine) {
+        setStatus('ended');
+        showError('You are offline. Reconnect to start chatting.');
+        return;
+      }
+
       const ws = new WebSocket(getWsUrl());
       wsRef.current = ws;
+      lastPongRef.current = Date.now();
 
       ws.onopen = () => {
+        lastPongRef.current = Date.now();
         pingIntervalRef.current = window.setInterval(() => {
+          if (!navigator.onLine || Date.now() - lastPongRef.current > 7000) {
+            wipeOnConnectionLost('Connection lost. Shared documents were wiped.');
+            return;
+          }
           if (ws.readyState === WebSocket.OPEN) {
             ws.send(JSON.stringify({ type: 'ping' } satisfies ClientMessage));
           }
-        }, 25_000);
+        }, 4000);
       };
 
       ws.onmessage = (event) => {
@@ -107,7 +137,12 @@ export function App() {
 
         switch (msg.type) {
           case 'connected': {
+            lastPongRef.current = Date.now();
             ws.send(JSON.stringify({ type: 'find', role } satisfies ClientMessage));
+            break;
+          }
+          case 'pong': {
+            lastPongRef.current = Date.now();
             break;
           }
           case 'searching': {
@@ -187,17 +222,41 @@ export function App() {
         pingIntervalRef.current = null;
       }
       if (wsRef.current === ws) {
-        roomTokenRef.current = null;
-        setStrangerTyping(false);
-        setStatus('ended');
-        setItems((prev) => prev.filter((item) => item.kind !== 'deck'));
+        wipeOnConnectionLost('Connection lost. Shared documents were wiped.');
       }
     };
 
     ws.onerror = () => {
-      showError('Connection error. Click Next to reconnect.');
+      if (wsRef.current === ws) {
+        wipeOnConnectionLost('Connection lost. Shared documents were wiped.');
+      }
     };
-  }, [closeSocket, showError]);
+  }, [closeSocket, showError, wipeOnConnectionLost]);
+
+  useEffect(() => {
+    const handleOffline = () => {
+      if (wsRef.current) {
+        wipeOnConnectionLost('Network offline. Shared documents were wiped.');
+      }
+    };
+
+    const handleVisibility = () => {
+      if (!navigator.onLine && wsRef.current) {
+        wipeOnConnectionLost('Network offline. Shared documents were wiped.');
+        return;
+      }
+      if (!document.hidden && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+        wsRef.current.send(JSON.stringify({ type: 'ping' } satisfies ClientMessage));
+      }
+    };
+
+    window.addEventListener('offline', handleOffline);
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.removeEventListener('offline', handleOffline);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [wipeOnConnectionLost]);
 
   useEffect(() => {
     return () => {

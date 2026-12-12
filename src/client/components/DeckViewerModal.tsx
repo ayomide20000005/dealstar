@@ -41,16 +41,25 @@ export function DeckViewerModal({
     const blockAction = (e: Event) => {
       e.preventDefault();
     };
+    const handleOffline = () => {
+      if (containerRef.current) {
+        containerRef.current.innerHTML = '';
+      }
+      setDocxHtml(null);
+      onClose();
+    };
 
     window.addEventListener('keydown', blockKeys, true);
+    window.addEventListener('offline', handleOffline);
     document.addEventListener('copy', blockAction, true);
     document.addEventListener('cut', blockAction, true);
     return () => {
       window.removeEventListener('keydown', blockKeys, true);
+      window.removeEventListener('offline', handleOffline);
       document.removeEventListener('copy', blockAction, true);
       document.removeEventListener('cut', blockAction, true);
     };
-  }, []);
+  }, [onClose]);
 
   useEffect(() => {
     let cancelled = false;
