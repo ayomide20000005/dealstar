@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import type { DeckAttachment } from '../../shared/protocol';
+import type { DeckAttachment, UserRole } from '../../shared/protocol';
 import { DeckViewerModal } from './DeckViewerModal';
 import { Logo } from './Logo';
 
@@ -27,7 +27,9 @@ export type ChatItem =
 export type ChatStatus = 'connecting' | 'searching' | 'chatting' | 'ended';
 
 interface ChatViewProps {
+  userRole: UserRole | null;
   status: ChatStatus;
+  partnerRole: UserRole | null;
   partnerCountry: string | null;
   items: ChatItem[];
   strangerTyping: boolean;
@@ -54,7 +56,9 @@ function getDocBadge(filename: string, contentType: string): string {
 }
 
 export function ChatView({
+  userRole,
   status,
+  partnerRole,
   partnerCountry,
   items,
   strangerTyping,
@@ -154,15 +158,28 @@ export function ChatView({
     onUploadDeck(file);
   };
 
+  const partnerRoleLabel =
+    partnerRole === 'founder'
+      ? 'Founder'
+      : partnerRole === 'investor'
+        ? 'Investor'
+        : null;
+
+  const partnerIdentity = partnerRoleLabel
+    ? `${partnerRoleLabel} · ${partnerCountry || 'Unknown'}`
+    : partnerCountry || 'Unknown';
+
+  const waitingTarget = userRole === 'founder' ? 'an investor' : 'a founder';
+
   const headerStatusText =
     status === 'connecting'
       ? 'Connecting…'
       : status === 'searching'
-        ? 'Finding a stranger…'
+        ? `Waiting for ${waitingTarget}…`
         : status === 'chatting'
-          ? partnerCountry || 'Unknown'
-          : partnerCountry
-            ? `${partnerCountry} · Ended`
+          ? partnerIdentity
+          : partnerRoleLabel
+            ? `${partnerIdentity} · Ended`
             : 'Ended';
 
   return (
@@ -191,7 +208,11 @@ export function ChatView({
         {status === 'searching' || status === 'connecting' ? (
           <div className="chat-center-notice">
             <span className="spinner" aria-hidden="true" />
-            <p>{status === 'connecting' ? 'Connecting…' : 'Looking for someone to chat with…'}</p>
+            <p>
+              {status === 'connecting'
+                ? 'Connecting…'
+                : `Waiting for ${waitingTarget}…`}
+            </p>
           </div>
         ) : (
           <div className="messages-list">

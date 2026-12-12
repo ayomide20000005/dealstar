@@ -1,5 +1,5 @@
 import { DurableObject } from 'cloudflare:workers';
-import type { ClientMessage, ServerMessage } from '../shared/protocol';
+import type { ClientMessage, ServerMessage, UserRole } from '../shared/protocol';
 import { signToken, type DeckTokenPayload, type RoomTokenPayload } from './crypto';
 
 export interface Env {
@@ -13,6 +13,7 @@ export interface Env {
 interface SessionAttachment {
   sessionId: string;
   country: string;
+  role: UserRole | null;
   status: 'idle' | 'waiting' | 'chatting';
   roomId: string | null;
   partnerSessionId: string | null;
@@ -111,6 +112,7 @@ export class MatchmakerDO extends DurableObject<Env> {
     const attachment: SessionAttachment = {
       sessionId,
       country,
+      role: null,
       status: 'idle',
       roomId: null,
       partnerSessionId: null,
@@ -147,14 +149,24 @@ export class MatchmakerDO extends DurableObject<Env> {
       }
 
       case 'find': {
+        if (msg.role !== 'founder' && msg.role !== 'investor') {
+          this.send(ws, { type: 'error', message: 'Invalid role selected.' });
+          return;
+        }
         if (att.status === 'chatting' || att.status === 'waiting') {
           return;
         }
+        att.role = msg.role;
+        this.setAttachment(ws, att);
         await this.enqueueAndMatch(ws, att);
         break;
       }
 
       case 'next': {
+        if (!att.role) {
+          this.send(ws, { type: 'error', message: 'Please select Founder or Investor first.' });
+          return;
+        }
         const previousPartnerId = att.partnerSessionId;
         this.leaveCurrentRoom(ws, att, true);
         await this.enqueueAndMatch(ws, att, previousPartnerId);
@@ -294,36 +306,33 @@ export class MatchmakerDO extends DurableObject<Env> {
     att: SessionAttachment,
     avoidSessionId?: string | null
   ): Promise<void> {
+    if (!att.role) return;
+
+    // Strict cross-queue matching: founders ONLY match investors, investors ONLY match founders
+    const targetRole: UserRole = att.role === 'founder' ? 'investor' : 'founder';
     const sockets = this.ctx.getWebSockets();
-    const candidates: Array<{ ws: WebSocket; att: SessionAttachment }> = [];
+    const oppositeQueue: Array<{ ws: WebSocket; att: SessionAttachment }> = [];
 
     for (const otherWs of sockets) {
       if (otherWs === ws || otherWs.readyState !== WebSocket.OPEN) continue;
       const otherAtt = this.getAttachment(otherWs);
       if (!otherAtt) continue;
       if (otherAtt.sessionId === att.sessionId) continue;
+      if (otherAtt.role !== targetRole) continue;
       if (otherAtt.status !== 'waiting' || otherAtt.roomId !== null) continue;
-      candidates.push({ ws: otherWs, att: otherAtt });
+      oppositeQueue.push({ ws: otherWs, att: otherAtt });
     }
 
-    // Oldest waiting user first (FIFO)
-    candidates.sort((a, b) => (a.att.queuedAt ?? 0) - (b.att.queuedAt ?? 0));
+    // Oldest waiting user in the opposite queue first (FIFO)
+    oppositeQueue.sort((a, b) => (a.att.queuedAt ?? 0) - (b.att.queuedAt ?? 0));
 
-    // Prefer someone other than the partner we just left if another user is available
-    let match =
-      candidates.find((c) => c.att.sessionId !== avoidSessionId) ??
-      (candidates.length > 0 && candidates[0].att.sessionId !== avoidSessionId
-        ? candidates[0]
-        : null);
+    // Prefer someone other than the partner just skipped if another user is waiting
+    const match =
+      oppositeQueue.find((c) => c.att.sessionId !== avoidSessionId) ??
+      oppositeQueue[0] ??
+      null;
 
-    // If the only waiting person is the previous partner (both clicked Next), allow rematch only if no one else exists?
-    // Wait: if both clicked Next and they're the only two online, matching avoids infinite waiting;
-    // otherwise if there are 3+ users, they get someone new.
-    if (!match && candidates.length > 0) {
-      match = candidates[0];
-    }
-
-    if (!match) {
+    if (!match || !match.att.role) {
       att.status = 'waiting';
       att.roomId = null;
       att.partnerSessionId = null;
@@ -366,6 +375,7 @@ export class MatchmakerDO extends DurableObject<Env> {
     this.send(ws, {
       type: 'matched',
       roomId,
+      partnerRole: match.att.role,
       partnerCountry: match.att.country,
       roomToken: tokenA,
     });
@@ -373,6 +383,7 @@ export class MatchmakerDO extends DurableObject<Env> {
     this.send(match.ws, {
       type: 'matched',
       roomId,
+      partnerRole: att.role,
       partnerCountry: att.country,
       roomToken: tokenB,
     });

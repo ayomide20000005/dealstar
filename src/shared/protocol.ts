@@ -1,3 +1,5 @@
+export type UserRole = 'founder' | 'investor';
+
 export interface DeckAttachment {
   id: string;
   filename: string;
@@ -8,7 +10,7 @@ export interface DeckAttachment {
 }
 
 export type ClientMessage =
-  | { type: 'find' }
+  | { type: 'find'; role: UserRole }
   | { type: 'message'; text: string }
   | { type: 'typing'; isTyping: boolean }
   | { type: 'next' }
@@ -21,6 +23,7 @@ export type ServerMessage =
   | {
       type: 'matched';
       roomId: string;
+      partnerRole: UserRole;
       partnerCountry: string;
       roomToken: string;
     }

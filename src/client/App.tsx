@@ -1,7 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { ClientMessage, DeckAttachment, ServerMessage } from '../shared/protocol';
+import type {
+  ClientMessage,
+  DeckAttachment,
+  ServerMessage,
+  UserRole,
+} from '../shared/protocol';
 import { ChatView, type ChatItem, type ChatStatus } from './components/ChatView';
 import { HomeView } from './components/HomeView';
+import { RoleSelectView } from './components/RoleSelectView';
 
 const MAX_DECK_BYTES = 10 * 1024 * 1024;
 const ALLOWED_EXTENSIONS = ['.pdf', '.docx'];
@@ -17,8 +23,10 @@ function getWsUrl(): string {
 }
 
 export function App() {
-  const [view, setView] = useState<'home' | 'chat'>('home');
+  const [view, setView] = useState<'home' | 'role' | 'chat'>('home');
+  const [userRole, setUserRole] = useState<UserRole | null>(null);
   const [status, setStatus] = useState<ChatStatus>('connecting');
+  const [partnerRole, setPartnerRole] = useState<UserRole | null>(null);
   const [partnerCountry, setPartnerCountry] = useState<string | null>(null);
   const [items, setItems] = useState<ChatItem[]>([]);
   const [strangerTyping, setStrangerTyping] = useState(false);
@@ -27,6 +35,7 @@ export function App() {
 
   const wsRef = useRef<WebSocket | null>(null);
   const roomTokenRef = useRef<string | null>(null);
+  const userRoleRef = useRef<UserRole | null>(null);
   const pingIntervalRef = useRef<number | null>(null);
   const errorTimerRef = useRef<number | null>(null);
 
@@ -66,61 +75,67 @@ export function App() {
     }
   }, []);
 
-  const connectAndSearch = useCallback(() => {
-    closeSocket();
-    setStatus('connecting');
-    setPartnerCountry(null);
-    setItems([]);
-    setStrangerTyping(false);
-    setErrorNotice(null);
+  const connectAndSearch = useCallback(
+    (role: UserRole) => {
+      closeSocket();
+      userRoleRef.current = role;
+      setStatus('connecting');
+      setPartnerRole(null);
+      setPartnerCountry(null);
+      setItems([]);
+      setStrangerTyping(false);
+      setErrorNotice(null);
 
-    const ws = new WebSocket(getWsUrl());
-    wsRef.current = ws;
+      const ws = new WebSocket(getWsUrl());
+      wsRef.current = ws;
 
-    ws.onopen = () => {
-      pingIntervalRef.current = window.setInterval(() => {
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: 'ping' } satisfies ClientMessage));
-        }
-      }, 25_000);
-    };
+      ws.onopen = () => {
+        pingIntervalRef.current = window.setInterval(() => {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'ping' } satisfies ClientMessage));
+          }
+        }, 25_000);
+      };
 
-    ws.onmessage = (event) => {
-      if (typeof event.data !== 'string') return;
-      let msg: ServerMessage;
-      try {
-        msg = JSON.parse(event.data) as ServerMessage;
-      } catch {
-        return;
-      }
+      ws.onmessage = (event) => {
+        if (typeof event.data !== 'string') return;
+        let msg: ServerMessage;
+        try {
+          msg = JSON.parse(event.data) as ServerMessage;
+        } catch {
+          return;
+        }
 
-      switch (msg.type) {
-        case 'connected': {
-          ws.send(JSON.stringify({ type: 'find' } satisfies ClientMessage));
-          break;
-        }
-        case 'searching': {
-          roomTokenRef.current = null;
-          setStatus('searching');
-          setPartnerCountry(null);
-          setItems([]);
-          setStrangerTyping(false);
-          break;
-        }
-        case 'matched': {
-          roomTokenRef.current = msg.roomToken;
-          setStatus('chatting');
-          setPartnerCountry(msg.partnerCountry);
-          setStrangerTyping(false);
-          setItems([
-            {
-              kind: 'system',
-              id: `matched-${msg.roomId}`,
-              text: `Connected with someone from ${msg.partnerCountry}.`,
-            },
-          ]);
-          break;
-        }
+        switch (msg.type) {
+          case 'connected': {
+            ws.send(JSON.stringify({ type: 'find', role } satisfies ClientMessage));
+            break;
+          }
+          case 'searching': {
+            roomTokenRef.current = null;
+            setStatus('searching');
+            setPartnerRole(null);
+            setPartnerCountry(null);
+            setItems([]);
+            setStrangerTyping(false);
+            break;
+          }
+          case 'matched': {
+            roomTokenRef.current = msg.roomToken;
+            setStatus('chatting');
+            setPartnerRole(msg.partnerRole);
+            setPartnerCountry(msg.partnerCountry);
+            setStrangerTyping(false);
+            const roleLabel = msg.partnerRole === 'founder' ? 'Founder' : 'Investor';
+            setItems([
+              {
+                kind: 'system',
+                id: `matched-${msg.roomId}`,
+                text: `Connected with ${roleLabel} · ${msg.partnerCountry}.`,
+              },
+            ]);
+            break;
+          }
         case 'message': {
           setStrangerTyping(false);
           setItems((prev) => [
@@ -195,27 +210,39 @@ export function App() {
   }, [closeSocket]);
 
   const handleStart = () => {
+    setView('role');
+  };
+
+  const handleSelectRole = (role: UserRole) => {
+    setUserRole(role);
     setView('chat');
-    connectAndSearch();
+    connectAndSearch(role);
   };
 
   const handleExit = () => {
     sendWs({ type: 'leave' });
     closeSocket();
+    userRoleRef.current = null;
+    setUserRole(null);
     setView('home');
     setItems([]);
+    setPartnerRole(null);
     setPartnerCountry(null);
     setStrangerTyping(false);
     setErrorNotice(null);
   };
 
   const handleNext = useCallback(() => {
+    const activeRole = userRoleRef.current;
     const ws = wsRef.current;
     if (!ws || ws.readyState !== WebSocket.OPEN) {
-      connectAndSearch();
+      if (activeRole) {
+        connectAndSearch(activeRole);
+      }
       return;
     }
     roomTokenRef.current = null;
+    setPartnerRole(null);
     setPartnerCountry(null);
     setItems([]);
     setStrangerTyping(false);
@@ -350,9 +377,15 @@ export function App() {
     return <HomeView onStart={handleStart} />;
   }
 
+  if (view === 'role') {
+    return <RoleSelectView onSelect={handleSelectRole} />;
+  }
+
   return (
     <ChatView
+      userRole={userRole}
       status={status}
+      partnerRole={partnerRole}
       partnerCountry={partnerCountry}
       items={items}
       strangerTyping={strangerTyping}
