@@ -1,0 +1,428 @@
+import { DurableObject } from 'cloudflare:workers';
+import type { ClientMessage, ServerMessage } from '../shared/protocol';
+import { signToken, type DeckTokenPayload, type RoomTokenPayload } from './crypto';
+
+export interface Env {
+  MATCHMAKER: DurableObjectNamespace<MatchmakerDO>;
+  DB: D1Database;
+  DECKS_BUCKET: R2Bucket;
+  ASSETS: Fetcher;
+  SIGNING_SECRET?: string;
+}
+
+interface SessionAttachment {
+  sessionId: string;
+  country: string;
+  status: 'idle' | 'waiting' | 'chatting';
+  roomId: string | null;
+  partnerSessionId: string | null;
+  queuedAt: number | null;
+}
+
+interface BroadcastDeckRequest {
+  roomId: string;
+  uploaderSessionId: string;
+  deckId: string;
+  filename: string;
+  sizeBytes: number;
+  createdAt: number;
+}
+
+const ROOM_TOKEN_TTL_MS = 1000 * 60 * 60 * 6; // 6 hours
+const DECK_LINK_TTL_MS = 1000 * 60 * 15; // 15 minutes
+const MAX_MESSAGE_LENGTH = 2000;
+
+export class MatchmakerDO extends DurableObject<Env> {
+  private getSecret(): string {
+    return this.env.SIGNING_SECRET || 'dealstar-default-ephemeral-signing-key';
+  }
+
+  private getAttachment(ws: WebSocket): SessionAttachment | null {
+    try {
+      const data = ws.deserializeAttachment() as SessionAttachment | null;
+      return data && typeof data.sessionId === 'string' ? data : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private setAttachment(ws: WebSocket, data: SessionAttachment): void {
+    try {
+      ws.serializeAttachment(data);
+    } catch {
+      // Socket may already be closed
+    }
+  }
+
+  private send(ws: WebSocket, msg: ServerMessage): void {
+    try {
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify(msg));
+      }
+    } catch {
+      // Ignore closed socket
+    }
+  }
+
+  private findSocketBySessionId(sessionId: string): WebSocket | null {
+    const sockets = this.ctx.getWebSockets();
+    for (const ws of sockets) {
+      if (ws.readyState !== WebSocket.OPEN) continue;
+      const att = this.getAttachment(ws);
+      if (att && att.sessionId === sessionId) {
+        return ws;
+      }
+    }
+    return null;
+  }
+
+  async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+
+    if (url.pathname === '/internal/verify-room' && request.method === 'POST') {
+      const body = (await request.json()) as { roomId: string; sessionId: string };
+      const ws = this.findSocketBySessionId(body.sessionId);
+      const att = ws ? this.getAttachment(ws) : null;
+      const authorized = Boolean(
+        att && att.status === 'chatting' && att.roomId === body.roomId
+      );
+      return Response.json({ authorized });
+    }
+
+    if (url.pathname === '/internal/broadcast-deck' && request.method === 'POST') {
+      const body = (await request.json()) as BroadcastDeckRequest;
+      const delivered = await this.broadcastDeck(body);
+      return Response.json({ delivered });
+    }
+
+    if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
+      return new Response('Expected WebSocket', { status: 426 });
+    }
+
+    const sessionId = request.headers.get('X-Session-Id') || crypto.randomUUID();
+    const country = request.headers.get('X-User-Country') || 'Unknown';
+
+    const pair = new WebSocketPair();
+    const [client, server] = Object.values(pair);
+
+    this.ctx.acceptWebSocket(server);
+
+    const attachment: SessionAttachment = {
+      sessionId,
+      country,
+      status: 'idle',
+      roomId: null,
+      partnerSessionId: null,
+      queuedAt: null,
+    };
+    this.setAttachment(server, attachment);
+
+    this.send(server, {
+      type: 'connected',
+      sessionId,
+      country,
+    });
+
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  async webSocketMessage(ws: WebSocket, rawMessage: string | ArrayBuffer): Promise<void> {
+    if (typeof rawMessage !== 'string') return;
+
+    let msg: ClientMessage;
+    try {
+      msg = JSON.parse(rawMessage) as ClientMessage;
+    } catch {
+      return;
+    }
+
+    const att = this.getAttachment(ws);
+    if (!att) return;
+
+    switch (msg.type) {
+      case 'ping': {
+        this.send(ws, { type: 'pong' });
+        break;
+      }
+
+      case 'find': {
+        if (att.status === 'chatting' || att.status === 'waiting') {
+          return;
+        }
+        await this.enqueueAndMatch(ws, att);
+        break;
+      }
+
+      case 'next': {
+        const previousPartnerId = att.partnerSessionId;
+        this.leaveCurrentRoom(ws, att, true);
+        await this.enqueueAndMatch(ws, att, previousPartnerId);
+        break;
+      }
+
+      case 'leave': {
+        this.leaveCurrentRoom(ws, att, true);
+        break;
+      }
+
+      case 'message': {
+        if (att.status !== 'chatting' || !att.partnerSessionId) return;
+        const text = typeof msg.text === 'string' ? msg.text.trim() : '';
+        if (!text || text.length > MAX_MESSAGE_LENGTH) return;
+
+        const partnerWs = this.findSocketBySessionId(att.partnerSessionId);
+        if (!partnerWs) {
+          this.leaveCurrentRoom(ws, att, false);
+          this.send(ws, { type: 'stranger_left' });
+          return;
+        }
+
+        const id = crypto.randomUUID();
+        const timestamp = Date.now();
+
+        this.send(partnerWs, {
+          type: 'message',
+          id,
+          sender: 'stranger',
+          text,
+          timestamp,
+        });
+        this.send(ws, {
+          type: 'message',
+          id,
+          sender: 'you',
+          text,
+          timestamp,
+        });
+        break;
+      }
+
+      case 'typing': {
+        if (att.status !== 'chatting' || !att.partnerSessionId) return;
+        const partnerWs = this.findSocketBySessionId(att.partnerSessionId);
+        if (partnerWs) {
+          this.send(partnerWs, { type: 'typing', isTyping: Boolean(msg.isTyping) });
+        }
+        break;
+      }
+    }
+  }
+
+  async webSocketClose(ws: WebSocket): Promise<void> {
+    this.handleDisconnect(ws);
+  }
+
+  async webSocketError(ws: WebSocket): Promise<void> {
+    this.handleDisconnect(ws);
+  }
+
+  private handleDisconnect(ws: WebSocket): void {
+    const att = this.getAttachment(ws);
+    if (!att) return;
+    this.leaveCurrentRoom(ws, att, true);
+  }
+
+  private leaveCurrentRoom(
+    ws: WebSocket,
+    att: SessionAttachment,
+    notifyPartner: boolean
+  ): void {
+    const roomId = att.roomId;
+    const partnerSessionId = att.partnerSessionId;
+
+    att.status = 'idle';
+    att.roomId = null;
+    att.partnerSessionId = null;
+    att.queuedAt = null;
+    this.setAttachment(ws, att);
+
+    if (roomId) {
+      this.ctx.waitUntil(
+        this.env.DB.prepare('UPDATE chat_rooms SET ended_at = ? WHERE id = ? AND ended_at IS NULL')
+          .bind(Date.now(), roomId)
+          .run()
+          .catch(() => {})
+      );
+    }
+
+    if (partnerSessionId) {
+      const partnerWs = this.findSocketBySessionId(partnerSessionId);
+      if (partnerWs) {
+        const partnerAtt = this.getAttachment(partnerWs);
+        if (partnerAtt && partnerAtt.roomId === roomId) {
+          partnerAtt.status = 'idle';
+          partnerAtt.roomId = null;
+          partnerAtt.partnerSessionId = null;
+          partnerAtt.queuedAt = null;
+          this.setAttachment(partnerWs, partnerAtt);
+
+          if (notifyPartner) {
+            this.send(partnerWs, { type: 'stranger_left' });
+          }
+        }
+      }
+    }
+  }
+
+  private async enqueueAndMatch(
+    ws: WebSocket,
+    att: SessionAttachment,
+    avoidSessionId?: string | null
+  ): Promise<void> {
+    const sockets = this.ctx.getWebSockets();
+    const candidates: Array<{ ws: WebSocket; att: SessionAttachment }> = [];
+
+    for (const otherWs of sockets) {
+      if (otherWs === ws || otherWs.readyState !== WebSocket.OPEN) continue;
+      const otherAtt = this.getAttachment(otherWs);
+      if (!otherAtt) continue;
+      if (otherAtt.sessionId === att.sessionId) continue;
+      if (otherAtt.status !== 'waiting' || otherAtt.roomId !== null) continue;
+      candidates.push({ ws: otherWs, att: otherAtt });
+    }
+
+    // Oldest waiting user first (FIFO)
+    candidates.sort((a, b) => (a.att.queuedAt ?? 0) - (b.att.queuedAt ?? 0));
+
+    // Prefer someone other than the partner we just left if another user is available
+    let match =
+      candidates.find((c) => c.att.sessionId !== avoidSessionId) ??
+      (candidates.length > 0 && candidates[0].att.sessionId !== avoidSessionId
+        ? candidates[0]
+        : null);
+
+    // If the only waiting person is the previous partner (both clicked Next), allow rematch only if no one else exists?
+    // Wait: if both clicked Next and they're the only two online, matching avoids infinite waiting;
+    // otherwise if there are 3+ users, they get someone new.
+    if (!match && candidates.length > 0) {
+      match = candidates[0];
+    }
+
+    if (!match) {
+      att.status = 'waiting';
+      att.roomId = null;
+      att.partnerSessionId = null;
+      att.queuedAt = Date.now();
+      this.setAttachment(ws, att);
+      this.send(ws, { type: 'searching' });
+      return;
+    }
+
+    // Reserve both immediately before async token signing to prevent duplicate matches
+    const roomId = crypto.randomUUID();
+
+    att.status = 'chatting';
+    att.roomId = roomId;
+    att.partnerSessionId = match.att.sessionId;
+    att.queuedAt = null;
+    this.setAttachment(ws, att);
+
+    match.att.status = 'chatting';
+    match.att.roomId = roomId;
+    match.att.partnerSessionId = att.sessionId;
+    match.att.queuedAt = null;
+    this.setAttachment(match.ws, match.att);
+
+    const secret = this.getSecret();
+    const exp = Date.now() + ROOM_TOKEN_TTL_MS;
+
+    const [tokenA, tokenB] = await Promise.all([
+      signToken<RoomTokenPayload>({ roomId, sessionId: att.sessionId, exp }, secret),
+      signToken<RoomTokenPayload>({ roomId, sessionId: match.att.sessionId, exp }, secret),
+    ]);
+
+    this.ctx.waitUntil(
+      this.env.DB.prepare('INSERT INTO chat_rooms (id, created_at) VALUES (?, ?)')
+        .bind(roomId, Date.now())
+        .run()
+        .catch(() => {})
+    );
+
+    this.send(ws, {
+      type: 'matched',
+      roomId,
+      partnerCountry: match.att.country,
+      roomToken: tokenA,
+    });
+
+    this.send(match.ws, {
+      type: 'matched',
+      roomId,
+      partnerCountry: att.country,
+      roomToken: tokenB,
+    });
+  }
+
+  private async broadcastDeck(req: BroadcastDeckRequest): Promise<boolean> {
+    const uploaderWs = this.findSocketBySessionId(req.uploaderSessionId);
+    const uploaderAtt = uploaderWs ? this.getAttachment(uploaderWs) : null;
+
+    if (!uploaderWs || !uploaderAtt || uploaderAtt.roomId !== req.roomId) {
+      return false;
+    }
+
+    const partnerWs = uploaderAtt.partnerSessionId
+      ? this.findSocketBySessionId(uploaderAtt.partnerSessionId)
+      : null;
+    const partnerAtt = partnerWs ? this.getAttachment(partnerWs) : null;
+
+    const secret = this.getSecret();
+    const expiresAt = Date.now() + DECK_LINK_TTL_MS;
+
+    const uploaderToken = await signToken<DeckTokenPayload>(
+      {
+        deckId: req.deckId,
+        roomId: req.roomId,
+        sessionId: uploaderAtt.sessionId,
+        exp: expiresAt,
+      },
+      secret
+    );
+
+    const msgId = crypto.randomUUID();
+
+    this.send(uploaderWs, {
+      type: 'deck',
+      id: msgId,
+      sender: 'you',
+      timestamp: req.createdAt,
+      deck: {
+        id: req.deckId,
+        filename: req.filename,
+        sizeBytes: req.sizeBytes,
+        previewUrl: `/api/decks/${req.deckId}?token=${encodeURIComponent(uploaderToken)}`,
+        downloadUrl: `/api/decks/${req.deckId}?token=${encodeURIComponent(uploaderToken)}&download=1`,
+        expiresAt,
+      },
+    });
+
+    if (partnerWs && partnerAtt && partnerAtt.roomId === req.roomId) {
+      const partnerToken = await signToken<DeckTokenPayload>(
+        {
+          deckId: req.deckId,
+          roomId: req.roomId,
+          sessionId: partnerAtt.sessionId,
+          exp: expiresAt,
+        },
+        secret
+      );
+
+      this.send(partnerWs, {
+        type: 'deck',
+        id: msgId,
+        sender: 'stranger',
+        timestamp: req.createdAt,
+        deck: {
+          id: req.deckId,
+          filename: req.filename,
+          sizeBytes: req.sizeBytes,
+          previewUrl: `/api/decks/${req.deckId}?token=${encodeURIComponent(partnerToken)}`,
+          downloadUrl: `/api/decks/${req.deckId}?token=${encodeURIComponent(partnerToken)}&download=1`,
+          expiresAt,
+        },
+      });
+    }
+
+    return true;
+  }
+}
